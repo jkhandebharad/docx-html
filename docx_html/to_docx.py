@@ -5,6 +5,7 @@ import json
 
 from lxml import etree
 
+from . import styles_part
 from .css import decode_bag, sort_ppr
 from .xmljson import XML_SPACE, from_json, resolve, w
 
@@ -69,6 +70,10 @@ def dec_blocks(h, parent, ctx):
             dec_tbl(child, parent, ctx)
         elif tag == "x-ml":
             x_ml(child, parent, ctx)
+        elif child.get("data-w"):
+            wrapper = etree.SubElement(parent, w(child.get("data-w")))
+            apply_attrs(wrapper, child, ctx)
+            dec_blocks(child, wrapper, ctx)
         elif tag in ("div", "section", "article"):
             dec_blocks(child, parent, ctx)
         elif tag and tag not in ("header", "footer", "script", "style"):
@@ -82,31 +87,33 @@ def add_t(run, text):
         t.set(XML_SPACE, "preserve")
 
 
-def dec_p(h, parent, ctx):
-    p = etree.SubElement(parent, W_P)
-    apply_attrs(p, h, ctx)
-    props(p, h, W_PPR, w("pStyle"), "p", ctx)
-
+def dec_inline(h, parent, ctx):
+    """Paragraph-level content: runs, wrappers (hyperlink, ins, del, sdt...), raw XML."""
     def loose(text):
         if text and text.strip():
-            add_t(etree.SubElement(p, W_R), text)
+            add_t(etree.SubElement(parent, W_R), text)
 
     loose(h.text)
     for child in h:
         tag = local(child)
-        if tag == "span":
-            dec_r(child, p, ctx)
-        elif tag == "a":
-            link = etree.SubElement(p, w("hyperlink"))
-            apply_attrs(link, child, ctx)
-            for run in child:
-                if local(run) == "span":
-                    dec_r(run, link, ctx)
-        elif tag == "x-ml":
-            x_ml(child, p, ctx)
+        if tag == "x-ml":
+            x_ml(child, parent, ctx)
+        elif child.get("data-w") and tag:
+            wrapper = etree.SubElement(parent, w(child.get("data-w")))
+            apply_attrs(wrapper, child, ctx)
+            dec_inline(child, wrapper, ctx)
+        elif tag == "span":
+            dec_r(child, parent, ctx)
         elif tag:
             ctx.warn.append("ignored <%s> in paragraph" % tag)
         loose(child.tail)
+
+
+def dec_p(h, parent, ctx):
+    p = etree.SubElement(parent, W_P)
+    apply_attrs(p, h, ctx)
+    props(p, h, W_PPR, w("pStyle"), "p", ctx)
+    dec_inline(h, p, ctx)
     return p
 
 
@@ -120,13 +127,15 @@ def dec_r(h, parent, ctx):
         tag, kind = local(child), child.get("data-w")
         if tag == "span" and kind == "tab":
             etree.SubElement(r, w("tab"))
-        elif tag == "span" and kind == "t":
-            t = etree.SubElement(r, W_T)
+        elif tag == "span" and kind in ("t", "delText", "instrText"):
+            t = etree.SubElement(r, w(kind))
             apply_attrs(t, child, ctx)
             t.text = child.text or None
         elif tag == "br":
             apply_attrs(etree.SubElement(r, w("br")), child, ctx)
         elif tag == "x-ml":
+            x_ml(child, r, ctx)
+        elif tag == "img" and child.get("data-x"):
             x_ml(child, r, ctx)
         elif tag:
             ctx.warn.append("ignored <%s> in run" % tag)
@@ -139,7 +148,7 @@ def dec_r(h, parent, ctx):
 def dec_tbl(h, parent, ctx):
     tbl = etree.SubElement(parent, w("tbl"))
     apply_attrs(tbl, h, ctx)
-    props(tbl, h, w("tblPr"), None, "tbl", ctx)
+    props(tbl, h, w("tblPr"), w("tblStyle"), "tbl", ctx)
     if h.get("data-w-grid"):
         from_json(json.loads(h.get("data-w-grid")), tbl, ctx.scope)
 
@@ -231,6 +240,9 @@ def html_to_docx(data):
                 parts[name] = base64.b64decode(el.text or "")
             else:
                 parts[name] = _raw_text(el, was_xml).encode("utf-8")
+        elif tag == "style" and name:
+            shell = json.loads(el.get("data-w-root"))
+            parts[name] = _serialize(styles_part.decode(shell, _raw_text(el, was_xml), warn))
         elif name and el.get("data-w-root"):
             shell = json.loads(el.get("data-w-root"))
             if tag == "main":

@@ -208,6 +208,24 @@ class Ind(Fields):
         return out
 
 
+class Width:
+    """w:tcW / w:tblW in twips -> width."""
+    css = {"width"}
+
+    def enc(self, attrs):
+        if attrs.get("type") == "dxa" and "w" in attrs:
+            css = TW[0](attrs["w"])
+            if css is not None and TW[1](css) == attrs["w"]:
+                return [("width", css)], {"w", "type"}
+        return [], set()
+
+    def dec(self, css):
+        width = TW[1](css.get("width", ""))
+        return {"w": width, "type": "dxa"} if width is not None else {}
+
+
+SHD = Fields(("fill", "background-color", _color_to, _color_from))
+
 CODECS = {
     "r": {
         "b": Toggle("font-weight", "bold", "normal"),
@@ -224,13 +242,17 @@ CODECS = {
         "jc": Fields(("val", "text-align", *JC)),
         "spacing": Spacing(),
         "ind": Ind(),
+        "shd": SHD,
     },
     "sect": {
         "pgSz": Fields(("w", "width", *TW), ("h", "min-height", *TW)),
         "pgMar": Fields(("top", "padding-top", *TW), ("right", "padding-right", *TW),
                         ("bottom", "padding-bottom", *TW), ("left", "padding-left", *TW)),
     },
-    "tbl": {}, "tr": {}, "tc": {},
+    "tbl": {"tblW": Width(), "shd": SHD},
+    "tr": {},
+    "tc": {"tcW": Width(), "shd": SHD},
+    "style": {},
 }
 OWNER = {kind: {prop: local for local, codec in codecs.items() for prop in codec.css}
          for kind, codecs in CODECS.items()}
@@ -246,44 +268,110 @@ PPR_ORDER = ["pStyle", "keepNext", "keepLines", "pageBreakBefore", "framePr",
              "pPrChange"]
 
 
-# ---- tab stops: --w-tabs: left 36pt, right 468pt dot
+# ---- codecs for property elements that have children
 
-TABS = "--w-tabs"
+class Tabs:
+    """--w-tabs: left 36pt, right 468pt dot"""
+    props = {"--w-tabs"}
 
-
-def _tabs_enc(el, parent_ns):
-    if el.attrib or el.nsmap != parent_ns or not len(el):
-        return None
-    parts = []
-    for tab in el:
-        if tab.tag != "{%s}tab" % W or len(tab):
+    def enc(self, el, parent_ns):
+        if el.attrib or el.nsmap != parent_ns or not len(el):
             return None
-        attrs = {}
-        for key, value in tab.attrib.items():
-            uri, local = split(key)
-            if uri != W or local not in ("val", "pos", "leader"):
+        parts = []
+        for tab in el:
+            if tab.tag != "{%s}tab" % W or len(tab):
                 return None
-            attrs[local] = value
-        pos = TW[0](attrs.get("pos", ""))
-        if (pos is None or TW[1](pos) != attrs["pos"]
-                or not re.fullmatch(r"[A-Za-z]+", attrs.get("val", ""))
-                or not re.fullmatch(r"[A-Za-z]+", attrs.get("leader", "x"))):
+            attrs = {}
+            for key, value in tab.attrib.items():
+                uri, local = split(key)
+                if uri != W or local not in ("val", "pos", "leader"):
+                    return None
+                attrs[local] = value
+            pos = TW[0](attrs.get("pos", ""))
+            if (pos is None or TW[1](pos) != attrs["pos"]
+                    or not re.fullmatch(r"[A-Za-z]+", attrs.get("val", ""))
+                    or not re.fullmatch(r"[A-Za-z]+", attrs.get("leader", "x"))):
+                return None
+            parts.append(" ".join(filter(None, [attrs["val"], pos, attrs.get("leader")])))
+        return [("--w-tabs", ", ".join(parts))]
+
+    def dec(self, decls, pr):
+        tabs = etree.SubElement(pr, "{%s}tabs" % W)
+        for part in decls[0][1].split(","):
+            bits = part.split()
+            if len(bits) < 2 or TW[1](bits[1]) is None:
+                continue
+            tab = etree.SubElement(tabs, "{%s}tab" % W)
+            tab.set("{%s}val" % W, bits[0])
+            if len(bits) > 2:
+                tab.set("{%s}leader" % W, bits[2])
+            tab.set("{%s}pos" % W, TW[1](bits[1]))
+
+
+class Borders:
+    """w:tcBorders / w:tblBorders / w:pBdr -> border-top:0.5pt solid #000000 ..."""
+    SIDES = {"top": "border-top", "left": "border-left", "bottom": "border-bottom",
+             "right": "border-right", "insideH": "--w-border-insideH",
+             "insideV": "--w-border-insideV"}
+    LINES = {"single": "solid", "double": "double", "dashed": "dashed", "dotted": "dotted"}
+    VALUE = re.compile(r"(\d+(?:\.\d+)?)pt (\w+)(?: #([0-9A-Fa-f]{6}))?")
+
+    def __init__(self, local):
+        self.local = local
+        self.props = set(self.SIDES.values())
+
+    def _side(self, css):
+        m = self.VALUE.fullmatch(css.strip())
+        line = {v: k for k, v in self.LINES.items()}.get(m.group(2)) if m else None
+        if line is None:
             return None
-        parts.append(" ".join(filter(None, [attrs["val"], pos, attrs.get("leader")])))
-    return ", ".join(parts)
+        return {"val": line, "sz": str(round(float(m.group(1)) * 8)), "space": "0",
+                "color": m.group(3) or "auto"}
+
+    def enc(self, el, parent_ns):
+        if el.attrib or el.nsmap != parent_ns or not len(el):
+            return None
+        decls = []
+        for side in el:
+            uri, local = split(side.tag)
+            if uri != W or local not in self.SIDES or len(side):
+                return None
+            attrs = {}
+            for key, value in side.attrib.items():
+                attr_uri, attr = split(key)
+                if attr_uri != W:
+                    return None
+                attrs[attr] = value
+            if (set(attrs) != {"val", "sz", "space", "color"} or attrs["val"] not in self.LINES
+                    or not attrs["sz"].isdigit()):
+                return None
+            css = "%.10gpt %s" % (int(attrs["sz"]) / 8, self.LINES[attrs["val"]])
+            if HEX6.fullmatch(attrs["color"]):
+                css += " #" + attrs["color"]
+            if self._side(css) != attrs:
+                return None
+            decls.append((self.SIDES[local], css))
+        return decls if len({d[0] for d in decls}) == len(decls) else None
+
+    def dec(self, decls, pr):
+        el = etree.SubElement(pr, "{%s}%s" % (W, self.local))
+        names = {v: k for k, v in self.SIDES.items()}
+        for prop, css in decls:
+            attrs = self._side(css)
+            if attrs is not None:
+                side = etree.SubElement(el, "{%s}%s" % (W, names[prop]))
+                for attr, value in attrs.items():
+                    side.set("{%s}%s" % (W, attr), value)
 
 
-def _tabs_dec(value, pr):
-    tabs = etree.SubElement(pr, "{%s}tabs" % W)
-    for part in value.split(","):
-        bits = part.split()
-        if len(bits) < 2 or TW[1](bits[1]) is None:
-            continue
-        tab = etree.SubElement(tabs, "{%s}tab" % W)
-        tab.set("{%s}val" % W, bits[0])
-        if len(bits) > 2:
-            tab.set("{%s}leader" % W, bits[2])
-        tab.set("{%s}pos" % W, TW[1](bits[1]))
+COMPLEX = {
+    "r": {}, "tr": {}, "sect": {}, "style": {},
+    "p": {"tabs": Tabs(), "pBdr": Borders("pBdr")},
+    "tbl": {"tblBorders": Borders("tblBorders")},
+    "tc": {"tcBorders": Borders("tcBorders")},
+}
+COMPLEX_OWNER = {kind: {prop: local for local, codec in codecs.items() for prop in codec.props}
+                 for kind, codecs in COMPLEX.items()}
 
 
 # ---- encode
@@ -327,10 +415,10 @@ def encode_bag(pr, kind, stats, skip=()):
             continue
         found = None
         if counts[child.tag] == 1:
-            if kind == "p" and child.tag == "{%s}tabs" % W:
-                value = _tabs_enc(child, parent_ns)
-                if value is not None:
-                    found = [(TABS, value)]
+            uri, local = split(child.tag)
+            cx = COMPLEX[kind].get(local) if uri == W else None
+            if cx is not None:
+                found = cx.enc(child, parent_ns)
             else:
                 found = _simple(child, parent_ns, codecs)
         if found is None:
@@ -360,7 +448,7 @@ def parse_style(style):
 
 
 def decode_bag(style, kind, pr, scope, warn):
-    codecs, owner = CODECS[kind], OWNER[kind]
+    codecs, owner, cowner = CODECS[kind], OWNER[kind], COMPLEX_OWNER[kind]
     groups, order = {}, []
 
     def group(key):
@@ -375,8 +463,8 @@ def decode_bag(style, kind, pr, scope, warn):
                 pr.set(resolve(key, scope, True), v)
         elif name in owner:
             group((W, owner[name]))["css"][name] = value
-        elif name == TABS and kind == "p":
-            group(("tabs", len(order)))["tabs"] = value
+        elif name in cowner:
+            group(("cx", cowner[name])).setdefault("decls", []).append((name, value))
         elif name.startswith("--") and value.startswith("["):
             group(("json", len(order)))["json"] = json.loads(value)
         elif name.startswith("--"):
@@ -394,8 +482,8 @@ def decode_bag(style, kind, pr, scope, warn):
         g = groups[key]
         if "json" in g:
             from_json(g["json"], pr, scope)
-        elif "tabs" in g:
-            _tabs_dec(g["tabs"], pr)
+        elif "decls" in g:
+            COMPLEX[kind][key[1]].dec(g["decls"], pr)
         else:
             uri, local = key
             el = etree.SubElement(pr, "{%s}%s" % (uri, local))

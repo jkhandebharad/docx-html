@@ -30,17 +30,29 @@ still fall back to JSON. The project is finished when that list is empty.
 
 - Sections as `<div class="docx-section">`, page size and margins as CSS
 - Headers and footers as `<header>` / `<footer>` inside their section
-- Paragraphs, runs, text, tabs, breaks, hyperlinks, tables, rows, cells
-- Paragraph and character styles as `class`
+- Footnotes, endnotes and comments as `<section class="docx-notes">`
+- Paragraphs, runs, text, tabs, breaks, tables, rows, cells
+- Hyperlinks, tracked changes (`<ins>` / `<del>`), content controls, simple fields
+- Paragraph, character and table styles as `class`
 - Bold, italic, colour, size, font, underline, highlight, caps, super/subscript
-- Alignment, spacing, line height, indents, tab stops (`--w-tabs`)
+- Alignment, spacing, line height, indents, tab stops (`--w-tabs`), shading
+- Cell and table widths, borders (`border-top:0.5pt solid #000000`)
+- **styles.xml as an editable CSS block** (`<style type="text/x-docx-styles">`):
+  `.Heading1 {…}`, `.Heading1::paragraph {…}`, `.Heading1::run {…}`.
+  Edit it and the change lands in styles.xml.
+- Legacy input (`.doc`, `.rtf`, `.odt`, `.wpd`) is converted to `.docx` first by
+  LibreOffice, or by macOS `textutil` for `.doc`/`.rtf`/`.odt`. That first step
+  is not lossless; everything after it is.
 
-Parts other than the document body, headers and footers (styles, theme,
-numbering, settings, media) are embedded verbatim and restored byte for byte.
-The `<style data-derived>` blocks are generated from them for display only.
+Display only (derived, regenerated on each conversion, ignored on the way
+back): the `<style data-derived>` blocks, list bullets and numbers, image
+`src`/size, `colspan`, `data-list`.
+
+All remaining parts (theme, numbering, settings, media) are embedded verbatim
+and restored byte for byte.
 
 ## Not native yet
 
-Styles and theme as editable CSS, numbering and lists, images, table borders
-and widths, footnotes, comments, tracked changes, fields, content controls,
-and legacy `.doc` input.
+Theme and numbering definitions as editable CSS, conditional table formatting
+(`w:tblStylePr`), cell margins, images and drawings as editable HTML, complex
+fields, vertical cell merges, tab-stop rendering, document defaults.

@@ -1,5 +1,9 @@
 """Reading and writing the DOCX zip package, and following relationships."""
+import os
 import posixpath
+import shutil
+import subprocess
+import tempfile
 import zipfile
 
 from lxml import etree
@@ -50,3 +54,25 @@ def find_rel(parts, part, suffix):
 
 def main_part(parts):
     return find_rel(parts, "", "/officeDocument") or "word/document.xml"
+
+
+def load(path):
+    """read_docx, converting legacy formats (.doc, .rtf, .odt, .wpd ...) first.
+
+    The conversion to .docx is done by LibreOffice if installed, else by macOS
+    textutil (.doc/.rtf/.odt only). That first step is NOT lossless; everything
+    after it is.
+    """
+    if zipfile.is_zipfile(path) and os.path.splitext(path)[1].lower() in (".docx", ".docm", ".dotx"):
+        return read_docx(path)
+    with tempfile.TemporaryDirectory() as folder:
+        office = shutil.which("soffice") or shutil.which("libreoffice")
+        out = os.path.join(folder, os.path.splitext(os.path.basename(path))[0] + ".docx")
+        if office:
+            subprocess.run([office, "--headless", "--convert-to", "docx", "--outdir", folder, path],
+                           check=True, capture_output=True)
+        elif shutil.which("textutil"):
+            subprocess.run(["textutil", "-convert", "docx", "-output", out, path], check=True)
+        else:
+            raise RuntimeError("need LibreOffice (soffice) to read %s" % path)
+        return read_docx(out)

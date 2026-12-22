@@ -3,7 +3,8 @@ import argparse
 import sys
 
 from . import (compare_packages, coverage_report, docx_to_html, html_to_docx,
-               read_docx, write_docx)
+               write_docx)
+from .package import load as read_docx
 
 
 def main(argv=None):

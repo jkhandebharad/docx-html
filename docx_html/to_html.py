@@ -17,10 +17,11 @@ import re
 
 from lxml import etree
 
+from . import styles_part
 from .css import Stats, encode_bag
-from .package import main_part, rels_for
-from .styles_css import BASE_CSS, styles_css, theme_css
-from .xmljson import R, XML_SPACE, attrs_json, jdump, parser, shell_json, to_json, w
+from .package import find_rel, main_part, rels_for
+from .styles_css import BASE_CSS, lists_css, styles_css, theme_css
+from .xmljson import R, W, XML_SPACE, attrs_json, jdump, parser, shell_json, to_json, w
 
 W_P, W_R, W_T, W_TAB, W_BR = w("p"), w("r"), w("t"), w("tab"), w("br")
 W_PPR, W_RPR, W_PSTYLE, W_RSTYLE = w("pPr"), w("rPr"), w("pStyle"), w("rStyle")
@@ -30,15 +31,27 @@ W_TBLPR, W_TBLGRID, W_TRPR, W_TBLPREX, W_TCPR = (
 W_SECTPR, W_BODY, W_HDR, W_FTR, W_HYPERLINK = (
     w("sectPr"), w("body"), w("hdr"), w("ftr"), w("hyperlink"))
 W_VAL = w("val")
+A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+# Elements that only wrap other content become HTML wrappers with data-w="name".
+INLINE_WRAP = {"hyperlink": "a", "ins": "ins", "del": "del", "moveTo": "ins",
+               "moveFrom": "del", "smartTag": "span", "fldSimple": "span",
+               "sdt": "span", "sdtContent": "span", "customXml": "span"}
+BLOCK_WRAP = {"sdt", "sdtContent", "customXml", "footnote", "endnote", "comment"}
+TEXT_LIKE = {w("delText"): "delText", w("instrText"): "instrText"}
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+               ".gif": "image/gif", ".bmp": "image/bmp", ".svg": "image/svg+xml"}
 STYLE_ID = re.compile(r"[A-Za-z0-9_-]+")
 VOID = {"br", "meta", "col", "hr", "img", "link"}
 BAD_TEXT = re.compile("[\x00-\x08\x0b-\x1f\ufffe\uffff]")
 
 
 class Ctx:
-    def __init__(self, ns, stats):
+    def __init__(self, ns, stats, conv=None, part=None):
         self.ns = ns
         self.stats = stats
+        self.conv = conv
+        self.part = part
 
     def plain(self, el):
         return el.nsmap == self.ns
@@ -96,9 +109,51 @@ def conv_block(el, out, ctx, allow_sect=False):
         return conv_p(el, out, ctx, allow_sect)
     if el.tag == W_TBL:
         conv_tbl(el, out, ctx)
+    elif wrap_name(el, ctx) in BLOCK_WRAP:
+        div = H(out, "div", data_w=wrap_name(el, ctx))
+        div.text = div.tail = "\n"
+        set_attrs(div, el)
+        conv_blocks(el, div, ctx)
     else:
         generic(el, out, ctx).tail = "\n"
     return None
+
+
+def wrap_name(el, ctx):
+    name = etree.QName(el)
+    return name.localname if name.namespace == W and ctx.plain(el) else None
+
+
+def conv_inline(el, out, ctx):
+    if el.tag == W_R:
+        conv_r(el, out, ctx)
+    elif wrap_name(el, ctx) in INLINE_WRAP:
+        name = wrap_name(el, ctx)
+        h = H(out, INLINE_WRAP[name], data_w=name)
+        set_attrs(h, el)
+        for kid in el:
+            conv_inline(kid, h, ctx)
+    else:
+        generic(el, out, ctx)
+
+
+def conv_drawing(el, out, ctx):
+    """A picture: exact JSON in data-x, plus a derived src and size for display."""
+    blip = next(el.iter("{%s}blip" % A), None)
+    rid = blip.get("{%s}embed" % R) if blip is not None else None
+    name = ctx.conv.rels_of(ctx.part).get(rid) if ctx.conv and rid else None
+    mime = IMAGE_TYPES.get(posixpath.splitext(name or "")[1].lower())
+    if not mime or name not in ctx.conv.parts:
+        return False
+    img = H(out, "img", data_x=jdump(to_json(el, ctx.ns)))
+    img.set("src", "data:%s;base64,%s" % (
+        mime, base64.b64encode(ctx.conv.parts[name]).decode("ascii")))
+    extent = next(el.iter("{%s}extent" % WP), None)
+    if extent is not None and (extent.get("cx") or "").isdigit() and (extent.get("cy") or "").isdigit():
+        img.set("style", "width:%.6gpt;height:%.6gpt" % (
+            int(extent.get("cx")) / 12700, int(extent.get("cy")) / 12700))
+    ctx.stats.fallback(el)
+    return True
 
 
 def conv_p(el, out, ctx, allow_sect=False):
@@ -121,17 +176,14 @@ def conv_p(el, out, ctx, allow_sect=False):
             sect = ppr[-1]
             skip.append(sect)
         p.set("style", encode_bag(ppr, "p", ctx.stats, skip))
+        num = ppr.find("%s/%s" % (w("numPr"), w("numId")))
+        if num is not None and ctx.conv is not None:
+            lvl = ppr.find("%s/%s" % (w("numPr"), w("ilvl")))
+            key = (num.get(W_VAL) or "", (lvl.get(W_VAL) if lvl is not None else None) or "0")
+            p.set("data-list", "%s-%s" % key)       # display only
+            ctx.conv.lists.add(key)
     for kid in rest:
-        if kid.tag == W_R:
-            conv_r(kid, p, ctx)
-        elif (kid.tag == W_HYPERLINK and ctx.plain(kid)
-              and all(k.tag == W_R for k in kid)):
-            a = H(p, "a", data_w="hyperlink")
-            set_attrs(a, kid)
-            for run in kid:
-                conv_r(run, a, ctx)
-        else:
-            generic(kid, p, ctx)
+        conv_inline(kid, p, ctx)
     return sect
 
 
@@ -174,6 +226,12 @@ def conv_r(el, out, ctx):
             H(span, "span", data_w="tab").text = "\t"
         elif kid.tag == W_BR and not len(kid) and ctx.plain(kid):
             set_attrs(H(span, "br"), kid)
+        elif kid.tag in TEXT_LIKE and not len(kid) and ctx.plain(kid):
+            t = H(span, "span", data_w=TEXT_LIKE[kid.tag])
+            set_attrs(t, kid)
+            t.text = kid.text or ""
+        elif kid.tag == w("drawing") and conv_drawing(kid, span, ctx):
+            pass
         else:
             generic(kid, span, ctx)
         last_bare = bare
@@ -188,7 +246,11 @@ def conv_tbl(el, out, ctx):
     table.text = table.tail = "\n"
     set_attrs(table, el)
     if W_TBLPR in found:
-        table.set("style", encode_bag(found[W_TBLPR], "tbl", ctx.stats))
+        ref = style_ref(found[W_TBLPR], w("tblStyle"), ctx)
+        if ref is not None:
+            table.set("class", ref.get(W_VAL))
+        table.set("style", encode_bag(found[W_TBLPR], "tbl", ctx.stats,
+                                      [ref] if ref is not None else ()))
     if W_TBLGRID in found:
         table.set("data-w-grid", jdump(to_json(found[W_TBLGRID], ctx.ns)))
         ctx.stats.fallback(found[W_TBLGRID])
@@ -243,6 +305,33 @@ class _Converter:
         self.stats = Stats()
         self.native = set()         # part names converted natively
         self.rels = {}
+        self.lists = set()          # (numId, ilvl) used directly on paragraphs
+        self._rels = {}
+
+    def rels_of(self, part):
+        if part not in self._rels:
+            self._rels[part] = {rid: t for rid, _type, t in rels_for(self.parts, part)}
+        return self._rels[part]
+
+    def native_part(self, name, tag, root_tags):
+        """A part whose root holds block content (header, footer, notes, comments)."""
+        if name in self.native or name not in self.parts:
+            return None
+        try:
+            root = etree.fromstring(self.parts[name], parser())
+        except etree.XMLSyntaxError:
+            return None
+        if root.tag not in root_tags:
+            return None
+        el = etree.Element(tag)
+        el.set("id", posixpath.splitext(posixpath.basename(name))[0])
+        el.set("data-part", name)
+        el.set("data-w-root", jdump(shell_json(root)))
+        el.text = el.tail = "\n"
+        conv_blocks(root, el, Ctx(root.nsmap, self.stats, self, name))
+        self.native.add(name)
+        self.stats.total += sum(1 for _ in root.iter())
+        return el
 
     def new_section(self, main, n):
         div = H(main, "div", id="section-%d" % n)
@@ -260,29 +349,17 @@ class _Converter:
             if ref.tag not in (w("headerReference"), w("footerReference")):
                 continue
             name = self.rels.get(ref.get("{%s}id" % R))
-            if not name or name in self.native or name not in self.parts:
+            is_header = ref.tag == w("headerReference")
+            el = self.native_part(name, "header" if is_header else "footer",
+                                  (W_HDR,) if is_header else (W_FTR,)) if name else None
+            if el is None:
                 continue
-            try:
-                root = etree.fromstring(self.parts[name], parser())
-            except etree.XMLSyntaxError:
-                continue
-            if root.tag not in (W_HDR, W_FTR):
-                continue
-            is_header = root.tag == W_HDR
-            el = etree.Element("header" if is_header else "footer")
-            el.set("id", posixpath.splitext(posixpath.basename(name))[0])
-            el.set("data-part", name)
             el.set("data-w-type", ref.get(w("type")) or "")
-            el.set("data-w-root", jdump(shell_json(root)))
-            el.text = el.tail = "\n"
-            conv_blocks(root, el, Ctx(root.nsmap, self.stats))
             if is_header:
                 div.insert(headers, el)
                 headers += 1
             else:
                 div.append(el)
-            self.native.add(name)
-            self.stats.total += sum(1 for _ in root.iter())
 
     def document(self, html_body, name):
         try:
@@ -293,9 +370,9 @@ class _Converter:
         if body is None or body.attrib or body.nsmap != root.nsmap:
             return
         self.rels = {rid: target for rid, _type, target in rels_for(self.parts, name)}
-        ctx = Ctx(root.nsmap, self.stats)
+        ctx = Ctx(root.nsmap, self.stats, self, name)
         main = H(html_body, "main", data_part=name,
-                 data_w_root=jdump(to_json(root, None, hole=body)))
+                 data_w_root=jdump(to_json(root, None, hole=lambda c: c is body)))
         main.set("class", "docx-document")
         main.text = main.tail = "\n"
         kids = list(body)
@@ -316,6 +393,20 @@ class _Converter:
             self.close_section(div, None, "none", ctx)
         self.native.add(name)
         self.stats.total += sum(1 for _ in root.iter())
+        for suffix, root_tag in (("/footnotes", "footnotes"), ("/endnotes", "endnotes"),
+                                 ("/comments", "comments")):
+            el = self.native_part(find_rel(self.parts, name, suffix), "section", (w(root_tag),))
+            if el is not None:
+                el.set("class", "docx-notes")
+                html_body.append(el)
+        styles = find_rel(self.parts, name, "/styles")
+        encoded = styles_part.encode(self.parts[styles], self.stats) if styles else None
+        if encoded:
+            el = H(html_body, "style", type="text/x-docx-styles", data_part=styles,
+                   data_w_root=jdump(encoded[0]))
+            el.text = etree.CDATA("\n" + encoded[1])
+            el.tail = "\n"
+            self.native.add(styles)
 
     def embed(self, html_body):
         manifest = H(html_body, "script", type="application/json", id="docx-manifest")
@@ -351,13 +442,14 @@ def docx_to_html(parts):
     head = H(html, "head")
     H(head, "meta", charset="utf-8")
     H(head, "title").text = "docx-html"
-    for kind, css in (("base", BASE_CSS), ("theme", theme_css(parts, doc)),
-                      ("styles", styles_css(parts, doc))):
-        H(head, "style", data_derived=kind).text = "\n" + css.strip() + "\n"
     body = H(html, "body")
     body.text = "\n"
     if doc in parts:
         conv.document(body, doc)
+    for kind, css in (("base", BASE_CSS), ("theme", theme_css(parts, doc)),
+                      ("styles", styles_css(parts, doc)),
+                      ("lists", lists_css(parts, doc, conv.lists))):
+        H(head, "style", data_derived=kind).text = "\n" + css.strip() + "\n"
     conv.embed(body)
     for el in html.iter():
         if not len(el) and el.text is None and el.tag not in VOID:

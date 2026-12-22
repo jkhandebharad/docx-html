@@ -9,7 +9,17 @@ import pytest
 from docx import Document
 from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT, WD_TAB_LEADER
+from docx.oxml import parse_xml
+from docx.oxml.ns import nsdecls
 from docx.shared import Inches, Pt, RGBColor
+
+TRACKED = (
+    '<w:p %s><w:ins w:id="901" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>inserted</w:t></w:r></w:ins>'
+    '<w:del w:id="902" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>deleted</w:delText></w:r></w:del>'
+    '<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>')
+CONTROL = (
+    '<w:sdt %s><w:sdtPr><w:alias w:val="Field"/></w:sdtPr><w:sdtContent>'
+    '<w:p><w:r><w:t>inside control</w:t></w:r></w:p></w:sdtContent></w:sdt>')
 
 
 def _png():
@@ -62,7 +72,11 @@ def rich_docx(tmp_path_factory):
     s.header.is_linked_to_previous = False
     s.header.paragraphs[0].text = "Header for section two"
     d.add_heading("Landscape section", 2)
-    d.add_paragraph("Last paragraph.")
+    last = d.add_paragraph("Last paragraph.")
+    last._p.addprevious(parse_xml(TRACKED % nsdecls("w")))
+    last._p.addprevious(parse_xml(CONTROL % nsdecls("w")))
+    if hasattr(d, "add_comment"):
+        d.add_comment(runs=last.runs, text="A review comment", author="Reviewer")
     path = tmp_path_factory.mktemp("docx") / "rich.docx"
     d.save(str(path))
     return str(path)

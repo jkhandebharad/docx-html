@@ -78,7 +78,7 @@ def to_json(el, parent_ns=None, hole=None):
     if el.text:
         out.append(el.text)
     for child in el:
-        out.append(None if child is hole else to_json(child, ns, hole))
+        out.append(None if hole is not None and hole(child) else to_json(child, ns, hole))
         if child.tail:
             out.append(child.tail)
     return out
