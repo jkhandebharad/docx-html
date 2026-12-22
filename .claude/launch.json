@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "docx-html-ui",
+      "runtimeExecutable": ".venv/bin/python",
+      "runtimeArgs": ["-m", "docx_html", "serve", "--port", "8765"],
+      "port": 8765
+    }
+  ]
+}

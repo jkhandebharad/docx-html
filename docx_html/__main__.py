@@ -18,7 +18,14 @@ def main(argv=None):
     p.add_argument("docx")
     p = sub.add_parser("roundtrip", help="docx -> html -> docx, then compare every part")
     p.add_argument("docx", nargs="+")
+    p = sub.add_parser("serve", help="open a local web page for converting files")
+    p.add_argument("--port", type=int, default=8765)
     args = ap.parse_args(argv)
+
+    if args.cmd == "serve":
+        from .server import serve
+        serve(args.port)
+        return 0
 
     if args.cmd == "to-html":
         text, stats = docx_to_html(read_docx(args.docx))
