@@ -15,6 +15,32 @@ pytest
 Prefer a page to a terminal? `python -m docx_html serve` opens a local
 upload-and-download UI at http://127.0.0.1:8765 for both directions.
 
+## Plain HTML mode (for editing and for AI models)
+
+The lossless HTML carries the whole Word package, so it is full of data a
+person or a model should never have to write. Plain mode gives only the body
+as HTML and CSS, and takes everything else from a template `.docx`:
+
+```bash
+python -m docx_html to-html --plain letter.docx letter.html
+# edit letter.html, or have a model write a new one in the same shape
+python -m docx_html to-docx --template letter.docx letter.html new-letter.docx
+```
+
+- **In the HTML:** paragraphs, runs, tables, lists (`data-list`), tab stops,
+  page breaks, links and embedded images, with classes for the template's
+  styles and inline CSS for direct formatting. No JSON, no ids, no parts.
+- **From the template, unchanged:** header, footer, page size and margins,
+  styles, theme, numbering, settings.
+- **Free-form HTML works too:** `<h1>`, `<b>`, `<i>`, `<ul>`, `<a>`, `<table>`,
+  CSS in px, named colours. Anything not understood is reported, not guessed.
+
+Plain mode is not an exact copy. Tracked changes are accepted, content
+controls and fields become their text, floating images become inline, and
+content with no plain form yet (footnote marks, shapes) is left out and
+listed. Classes and list ids refer to the template, so use a template that has
+them.
+
 ## How it stays lossless
 
 Every OOXML construct is written to HTML at one of three levels. All three are

@@ -2,8 +2,8 @@
 import argparse
 import sys
 
-from . import (compare_packages, coverage_report, docx_to_html, html_to_docx,
-               write_docx)
+from . import (compare_packages, coverage_report, docx_to_html, docx_to_plain_html,
+               html_to_docx, plain_html_to_docx, write_docx)
 from .package import load as read_docx
 
 
@@ -13,9 +13,14 @@ def main(argv=None):
     p = sub.add_parser("to-html", help="convert a .docx to a self-contained .html")
     p.add_argument("docx")
     p.add_argument("html")
+    p.add_argument("--plain", action="store_true",
+                   help="write HTML and CSS only (body only); convert back with --template")
     p = sub.add_parser("to-docx", help="convert that .html (edited or not) back to .docx")
     p.add_argument("html")
     p.add_argument("docx")
+    p.add_argument("--template", metavar="DOCX",
+                   help="for plain HTML: the Word file that supplies header, footer, "
+                        "page setup, styles and numbering")
     p = sub.add_parser("roundtrip", help="docx -> html -> docx, then compare every part")
     p.add_argument("docx", nargs="+")
     p = sub.add_parser("serve", help="open a local web page for converting files")
@@ -27,6 +32,13 @@ def main(argv=None):
         serve(args.port)
         return 0
 
+    if args.cmd == "to-html" and args.plain:
+        text, notes = docx_to_plain_html(read_docx(args.docx))
+        with open(args.html, "w", encoding="utf-8") as f:
+            f.write(text)
+        for message in notes:
+            print("note:", message, file=sys.stderr)
+        return 0
     if args.cmd == "to-html":
         text, stats = docx_to_html(read_docx(args.docx))
         with open(args.html, "w", encoding="utf-8") as f:
@@ -35,7 +47,14 @@ def main(argv=None):
         return 0
     if args.cmd == "to-docx":
         with open(args.html, "rb") as f:
-            parts, warnings = html_to_docx(f.read())
+            data = f.read()
+        if args.template:
+            parts, warnings = plain_html_to_docx(data, read_docx(args.template))
+        else:
+            parts, warnings = html_to_docx(data)
+            if not parts:
+                print("error: this is plain HTML; pass --template FILE.docx", file=sys.stderr)
+                return 2
         write_docx(parts, args.docx)
         for message in warnings:
             print("warning:", message, file=sys.stderr)

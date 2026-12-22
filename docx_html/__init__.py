@@ -1,11 +1,13 @@
 """Lossless DOCX <-> HTML conversion."""
 from .compare import compare_packages
 from .package import read_docx, write_docx
+from .plain import docx_to_plain_html, plain_html_to_docx
 from .to_docx import html_to_docx
 from .to_html import docx_to_html
 
 __all__ = ["read_docx", "write_docx", "docx_to_html", "html_to_docx",
-           "compare_packages", "coverage_report"]
+           "compare_packages", "coverage_report", "docx_to_plain_html",
+           "plain_html_to_docx"]
 
 
 def coverage_report(stats):

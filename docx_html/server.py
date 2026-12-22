@@ -9,28 +9,40 @@ import os
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import compare_packages, coverage_report, docx_to_html, html_to_docx, write_docx
+from . import (compare_packages, coverage_report, docx_to_html, docx_to_plain_html,
+               html_to_docx, plain_html_to_docx, write_docx)
 from .package import load
 from .ui import PAGE
 
 MAX_UPLOAD = 200 * 1024 * 1024
 
-def convert_to_html(data, name):
+def _load(data, name):
     suffix = os.path.splitext(name)[1] or ".docx"
     with tempfile.NamedTemporaryFile(suffix=suffix) as f:
         f.write(data)
         f.flush()
-        parts = load(f.name)
+        return load(f.name)
+
+
+def convert_to_html(data, name, plain=False):
+    parts = _load(data, name)
+    if plain:
+        html, notes = docx_to_plain_html(parts)
+        return {"html": html, "plain": True, "notes": notes}
     html, stats = docx_to_html(parts)
     differences = compare_packages(parts, html_to_docx(html)[0])
-    return {"html": html, "coverage": coverage_report(stats),
+    return {"html": html, "plain": False, "coverage": coverage_report(stats),
             "lossless": not differences, "differences": differences}
 
 
-def convert_to_docx(data):
+def convert_to_docx(data, template=None, template_name="template.docx"):
+    """template: bytes of the Word file that plain HTML takes its look from."""
     parts, warnings = html_to_docx(data)
     if not parts:
-        raise ValueError("this HTML was not produced by docx-html (no embedded document found)")
+        if template is None:
+            raise ValueError("this is plain HTML, so also choose the Word file to take the "
+                             "header, footer and styles from")
+        parts, warnings = plain_html_to_docx(data, _load(template, template_name))
     buffer = io.BytesIO()
     write_docx(parts, buffer)
     return buffer.getvalue(), warnings
@@ -62,10 +74,17 @@ class Handler(BaseHTTPRequestHandler):
         name = os.path.basename(parse_qs(url.query).get("name", ["file"])[0])
         try:
             if url.path == "/api/to-html":
-                body = json.dumps(convert_to_html(data, name)).encode("utf-8")
+                plain = parse_qs(url.query).get("mode") == ["plain"]
+                body = json.dumps(convert_to_html(data, name, plain)).encode("utf-8")
                 self._send(200, body, "application/json")
             elif url.path == "/api/to-docx":
-                docx, warnings = convert_to_docx(data)
+                template = parse_qs(url.query).get("template")
+                if template:        # body = 8-byte length of the HTML, the HTML, the template
+                    size = int.from_bytes(data[:8], "big")
+                    docx, warnings = convert_to_docx(data[8:8 + size], data[8 + size:],
+                                                     os.path.basename(template[0]))
+                else:
+                    docx, warnings = convert_to_docx(data)
                 self._send(200, docx, "application/vnd.openxmlformats-officedocument"
                            ".wordprocessingml.document",
                            [("X-Warnings", quote(json.dumps(warnings[:50])))])
