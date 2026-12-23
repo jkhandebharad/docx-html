@@ -1133,7 +1133,10 @@ def plain_html_to_docx(html, template_parts):
     builder = _Builder(parts, doc, scope, warn, _simplify(deepcopy(root)))
 
     page = parse_html(html)
-    start = next((el for el in page.iter() if local(el) == "body"), page)
+    start = next((el for el in page.iter() if local(el) == "body"), None)
+    if start is None:                   # a bare fragment such as one <table>
+        start = etree.Element("body")
+        start.append(page)
     sections = [el for el in start.iter()
                 if local(el) == "div" and "docx-section" in (el.get("class") or "").split()]
     sectioned = bool(sections)
