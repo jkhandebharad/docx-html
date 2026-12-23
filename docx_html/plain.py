@@ -31,6 +31,7 @@ from lxml import etree
 
 from .check import docx_paragraphs, html_paragraphs, html_text_reached, missing_text
 from .css import CODECS, COMPLEX_OWNER, OWNER, Toggle, parse_style, sort_ppr
+from .loose import OL_TYPES, Numbering, apply_style_blocks, clean_model_output
 from .package import find_rel, main_part
 from .to_docx import Ctx, dec_blocks, local, parse_html
 from .to_html import docx_to_html
@@ -434,6 +435,8 @@ def docx_to_plain_html(parts):
             if page:
                 el.set("class", "page-break")
             continue
+        if el.tag == "style":
+            el.set("class", "docx-styles")       # ours: not to be read back as page CSS
         for name in list(el.attrib):
             if name.startswith("data-") and name not in ("data-list", "data-object"):
                 del el.attrib[name]
@@ -475,16 +478,34 @@ COLORS = {"black": "000000", "white": "FFFFFF", "red": "FF0000", "green": "00800
           "blue": "0000FF", "gray": "808080", "grey": "808080", "yellow": "FFFF00",
           "orange": "FFA500", "purple": "800080", "navy": "000080", "teal": "008080",
           "maroon": "800000", "silver": "C0C0C0", "lime": "00FF00", "aqua": "00FFFF",
-          "fuchsia": "FF00FF", "olive": "808000"}
+          "fuchsia": "FF00FF", "olive": "808000", "darkblue": "00008B", "darkred": "8B0000",
+          "darkgreen": "006400", "darkgray": "A9A9A9", "darkgrey": "A9A9A9",
+          "lightgray": "D3D3D3", "lightgrey": "D3D3D3", "dimgray": "696969",
+          "lightblue": "ADD8E6", "lightgreen": "90EE90", "lightyellow": "FFFFE0",
+          "crimson": "DC143C", "firebrick": "B22222", "royalblue": "4169E1",
+          "steelblue": "4682B4", "midnightblue": "191970", "forestgreen": "228B22",
+          "seagreen": "2E8B57", "gold": "FFD700", "brown": "A52A2A", "pink": "FFC0CB",
+          "indigo": "4B0082", "violet": "EE82EE", "cyan": "00FFFF", "magenta": "FF00FF",
+          "whitesmoke": "F5F5F5", "gainsboro": "DCDCDC", "slategray": "708090",
+          "darkorange": "FF8C00", "tomato": "FF6347", "khaki": "F0E68C", "beige": "F5F5DC"}
+INHERIT = {"text-align", "color", "font-family", "font-size", "font-weight", "font-style",
+           "line-height", "text-transform", "font-variant", "text-decoration"}
+HARMLESS = {"border-collapse", "border-spacing", "box-sizing", "white-space", "list-style",
+            "list-style-type", "list-style-position", "cursor", "table-layout",
+            "word-wrap", "overflow-wrap", "word-break", "orphans", "widows"}
+BREAKS = {"always", "page", "left", "right"}
 SIDES = ("top", "right", "bottom", "left")
 BLOCK = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "table", "div", "section", "article",
          "ul", "ol", "li", "blockquote", "main", "body", "html", "pre", "figure", "aside",
-         "nav"}
-SKIP = {"script", "style", "head", "title", "meta", "link", "header", "footer", "hr", "x-ml"}
+         "nav", "center", "hr", "figcaption", "address", "dl", "dt", "dd", "form", "fieldset"}
+SKIP = {"script", "style", "head", "title", "meta", "link", "header", "footer", "x-ml"}
 IMPLIED = {"b": [("font-weight", "bold")], "strong": [("font-weight", "bold")],
            "i": [("font-style", "italic")], "em": [("font-style", "italic")],
            "u": [("text-decoration", "underline")],
-           "sup": [("vertical-align", "super")], "sub": [("vertical-align", "sub")]}
+           "sup": [("vertical-align", "super")], "sub": [("vertical-align", "sub")],
+           "mark": [("background-color", "yellow")],
+           "code": [("font-family", '"Courier New"')], "tt": [("font-family", '"Courier New"')],
+           "kbd": [("font-family", '"Courier New"')], "samp": [("font-family", '"Courier New"')]}
 NO_VALUE = {"none", "normal", "auto", "inherit", "initial", "unset"}
 IMAGE_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
              "image/bmp": ".bmp"}
@@ -529,7 +550,7 @@ def _color(value):
         return "#" + "".join(c * 2 for c in v[1:]).upper()
     if re.fullmatch(r"#[0-9a-f]{6}", v):
         return v.upper()
-    m = re.fullmatch(r"rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", v)
+    m = re.fullmatch(r"rgba?\(\s*(\d+)\s*[, ]\s*(\d+)\s*[, ]\s*(\d+)\s*(?:[,/]\s*[\d.%]+\s*)?\)", v)
     if m and all(int(g) < 256 for g in m.groups()):
         return "#%02X%02X%02X" % tuple(int(g) for g in m.groups())
     return None
@@ -565,6 +586,10 @@ TOGGLES = {
 
 
 def _candidates(name, value):
+    relative = re.fullmatch(r"(\d*\.?\d+)(em|rem|%)", value.strip().lower())
+    if name == "font-size" and relative:        # relative to an ordinary 12pt text size
+        factor = float(relative.group(1)) / (100 if relative.group(2) == "%" else 1)
+        return ["%.10gpt" % (round(factor * 24) / 2)]
     if name in LENGTH_PROPS:
         return [v for v in [_length(value)] if v]
     if name in ("color", "background-color"):
@@ -668,7 +693,17 @@ class _Builder:
         self.pr = self._prefix(scope, R, "r")
         self.rels = _Rels(parts, doc)
         self.styles = self._style_ids()
-        self.list_ids, self.list_for = self._numbering()
+        self.numbering = Numbering(parts, find_rel(parts, doc, "/numbering"))
+        self.list_ids = self.numbering.ids
+        self.inherited = []        # CSS that containers pass on to their paragraphs
+        self.css_classes = set()   # classes of the page's own <style> rules
+        self.break_next = False    # the next paragraph starts a new page
+        self.pre = False
+        self.changes = 0
+        strike = [("--%s-strike" % self.pw, "1")]
+        self.implied = dict(IMPLIED, s=strike, strike=strike)
+        self.implied["del"] = strike
+        self.implied["ins"] = [("text-decoration", "underline")]
         self.images = 0
         self.cur = None
         self.holders = []
@@ -688,28 +723,13 @@ class _Builder:
         root = etree.fromstring(self.parts[name], parser())
         return {s.get(w("styleId")) for s in root.iter(w("style"))}
 
-    def _numbering(self):
-        name = find_rel(self.parts, self.doc, "/numbering")
-        if not name:
-            return set(), {}
-        root = etree.fromstring(self.parts[name], parser())
-        formats = {}
-        for abstract in root.iter(w("abstractNum")):
-            fmt = abstract.find("%s/%s" % (w("lvl"), w("numFmt")))
-            formats[abstract.get(w("abstractNumId"))] = fmt.get(W_VAL) if fmt is not None else ""
-        ids, first = set(), {}
-        for num in root.iter(w("num")):
-            ref = num.find(w("abstractNumId"))
-            fmt = formats.get(ref.get(W_VAL) if ref is not None else None, "")
-            ids.add(num.get(w("numId")))
-            first.setdefault("ul" if fmt == "bullet" else "ol", num.get(w("numId")) + "-0")
-        return ids, first
-
     def note(self, message):
         if message not in self.warn:
             self.warn.append(message)
 
     def known(self, style):
+        if style in self.css_classes and (self.styles is None or style not in self.styles):
+            return False
         if style and (self.styles is None or style in self.styles):
             return True
         if style:
@@ -730,16 +750,71 @@ class _Builder:
                 items += [(name + "-" + s, bits[i]) for s, i in zip(SIDES, picks[len(bits)])]
             elif name == "border":
                 items += [("border-" + s, value) for s in ("top", "left", "bottom", "right")]
+            elif name == "background":
+                items += [("background-color", b) for b in bits if _color(b)][:1]
+            elif name == "text-decoration-line":
+                items.append(("text-decoration", value))
             else:
                 items.append((name, value))
         own, runs = [], []
         kinds = (kind, "r") if kind == "p" else (kind,)
+        for_runs = runs if kind == "p" else own
+
+        def custom(element, attr=None):
+            return "--%s-%s%s" % (self.pw, element, "-" + attr if attr else "")
+
         for name, value in items:
+            low = value.strip().lower()
             if name.startswith("--"):
                 if name in COMPLEX_OWNER[kind] or value[:1] not in ("[", "{"):
                     own.append((name, value))
                 else:
                     self.note("ignored %s: raw document data is not read from plain HTML" % name)
+                continue
+            if name in HARMLESS or (kind in ("tbl", "tr", "tc") and name in INHERIT):
+                continue                 # table text formatting is passed on to the paragraphs
+            if kind in ("p", "r") and name == "text-decoration":
+                if "line-through" in low:
+                    for_runs.append((custom("strike"), "1"))
+                if "underline" not in low:
+                    continue
+            if kind in ("p", "r") and name == "font-variant":
+                if "small-caps" in low:
+                    for_runs.append((custom("smallCaps"), "1"))
+                continue
+            if kind == "p" and name in ("page-break-before", "break-before"):
+                if low in BREAKS:
+                    own.append((custom("pageBreakBefore"), "1"))
+                continue
+            if kind == "p" and name in ("page-break-after", "break-after"):
+                if low in BREAKS:
+                    self.break_next = True
+                elif low == "avoid":
+                    own.append((custom("keepNext"), "1"))
+                continue
+            if kind == "p" and name in ("page-break-inside", "break-inside"):
+                if low == "avoid":
+                    own.append((custom("keepLines"), "1"))
+                continue
+            if kind == "p" and name == "line-height" and re.search(r"[a-z]", low) and _length(low):
+                own.append((custom("spacing", "line"), str(round(float(_length(low)[:-2]) * 20))))
+                own.append((custom("spacing", "lineRule"), "exact"))
+                continue
+            if kind in ("tbl", "tc") and name == "width" and re.fullmatch(r"\d*\.?\d+%", low):
+                element = "tblW" if kind == "tbl" else "tcW"
+                own.append((custom(element, "w"), str(round(float(low[:-1]) * 50))))
+                own.append((custom(element, "type"), "pct"))
+                continue
+            if kind == "tc" and name == "vertical-align":
+                where = {"top": "top", "middle": "center", "center": "center",
+                         "bottom": "bottom"}.get(low)
+                if where:
+                    own.append((custom("vAlign", "val"), where))
+                continue
+            if kind == "tr" and name in ("height", "min-height"):
+                if _length(low):
+                    own.append((custom("trHeight", "val"),
+                                str(round(float(_length(low)[:-2]) * 20))))
                 continue
             if name in COMPLEX_OWNER[kind]:
                 fitted = _length(value) if name.startswith("padding-") else _border(value)
@@ -752,11 +827,11 @@ class _Builder:
                 continue
             codec = CODECS[k][OWNER[k][name]]
             if isinstance(codec, Toggle):
-                fitted = TOGGLES[name](value.lower())
+                fitted = TOGGLES[name](low)
             else:
                 fitted = next((c for c in _candidates(name, value) if codec.dec({name: c})), None)
             if fitted is None:
-                if value.lower() not in NO_VALUE:
+                if low not in NO_VALUE:
                     self.note("could not use %s:%s" % (name, value))
                 continue
             (own if k == kind else runs).append((name, fitted))
@@ -772,16 +847,40 @@ class _Builder:
 
     # ---- blocks
 
+    def style_of(self, node):
+        """The style attribute, plus what old-fashioned attributes and tags mean."""
+        tag, extra = local(node), []
+        if tag == "th":
+            extra.append("font-weight:bold")
+        if tag == "center":
+            extra.append("text-align:center")
+        align = (node.get("align") or "").lower()
+        if align in ("left", "center", "right", "justify") and tag not in ("table", "img"):
+            extra.append("text-align:" + align)
+        if node.get("bgcolor"):
+            extra.append("background-color:" + node.get("bgcolor"))
+        if node.get("valign") and tag in ("td", "th"):
+            extra.append("vertical-align:" + node.get("valign"))
+        width = node.get("width") or ""
+        if tag in ("table", "td", "th") and re.fullmatch(r"\d+%?", width):
+            extra.append("width:" + (width if width.endswith("%") else width + "px"))
+        if tag == "font":
+            if node.get("color"):
+                extra.append("color:" + node.get("color"))
+            if node.get("face"):
+                extra.append("font-family:" + node.get("face"))
+        return ";".join(extra + [node.get("style") or ""])
+
+    @staticmethod
+    def passed_on(style):
+        return ";".join("%s:%s" % (n, v) for n, v in parse_style(style) if n.lower() in INHERIT)
+
     def blocks(self, src, dst):
         pending = []
 
         def flush():
             if any(not isinstance(n, str) or n.strip() for n in pending):
-                p = etree.SubElement(dst, "p")
-                self.place(p)
-                self.start_paragraph()
-                self.inline(pending, p, [], None, None)
-                self.end_paragraph()
+                self.paragraph(None, dst, nodes=list(pending))
             pending.clear()
 
         for node in _nodes(src):
@@ -789,7 +888,12 @@ class _Builder:
             if isinstance(node, str) or (tag and tag not in BLOCK and tag not in SKIP):
                 pending.append(node)
                 continue
-            if not tag or tag in SKIP:
+            if not tag:
+                continue
+            if tag in SKIP:
+                if tag in ("header", "footer") and "".join(node.itertext()).strip():
+                    self.note("the header and footer come from the template; "
+                              "the ones written in the HTML were not used")
                 continue
             flush()
             if tag == "div" and "docx-textbox" in (node.get("class") or "").split():
@@ -798,31 +902,53 @@ class _Builder:
                 self.flush_objects(dst)
                 self.table(node, dst)
             elif tag in ("ul", "ol"):
-                for item in node:
-                    if local(item) == "li":
-                        self.paragraph(item, dst, self.list_for.get(tag))
-                    elif local(item):
-                        self.blocks(item, dst)
-            elif tag == "p" or re.fullmatch(r"h[1-6]", tag) or tag == "li":
+                self.list(node, dst, 0, None)
+            elif tag in ("p", "li", "dt", "dd", "figcaption") or re.fullmatch(r"h[1-6]", tag):
                 self.paragraph(node, dst)
+            elif tag == "pre":
+                self.paragraph(node, dst, pre=True)
+            elif tag == "hr":
+                rule = etree.SubElement(dst, "p")
+                rule.set("style", "border-bottom:0.75pt solid")
+                self.place(rule)
             else:
+                style = self.style_of(node)
+                css = {n.lower(): v.strip().lower() for n, v in parse_style(style)}
+                if css.get("page-break-before", css.get("break-before")) in BREAKS:
+                    self.break_next = True
+                passed = self.passed_on(style)
+                if tag == "blockquote":
+                    passed += ";margin-left:36pt;margin-right:36pt"
+                self.inherited.append(passed)
                 self.blocks(node, dst)
+                self.inherited.pop()
+                if css.get("page-break-after", css.get("break-after")) in BREAKS:
+                    self.break_next = True
         flush()
 
-    def paragraph(self, node, dst, list_key=None):
-        tag = local(node)
+    def paragraph(self, node, dst, list_key=None, nodes=None, pre=False):
+        tag = local(node) if node is not None else ""
         p = etree.SubElement(dst, "p")
-        own, runs = self.decls(node.get("style"), "p")
-        style = next(iter((node.get("class") or "").split()), None)
-        if style is None and tag.startswith("h"):
+        new_page, self.break_next = self.break_next, False
+        style = ";".join(self.inherited + [self.style_of(node) if node is not None else ""])
+        if pre:
+            style = 'font-family:"Courier New";' + style
+        own, runs = self.decls(style, "p")
+        if new_page and not any(n.endswith("-pageBreakBefore") for n, _v in own):
+            own.insert(0, ("--%s-pageBreakBefore" % self.pw, "1"))
+        classes = (node.get("class") or "").split() if node is not None else []
+        style = next((c for c in classes if c not in self.css_classes
+                      or (self.styles and c in self.styles)), None)
+        if style is None and re.fullmatch(r"h[1-6]", tag):
             style = "Heading" + tag[1]
             if self.styles is not None and style not in self.styles:
                 style, runs = None, [("font-weight", "bold")] + runs
-        if style is None and tag == "li" and self.styles and "ListParagraph" in self.styles:
-            style = "ListParagraph"
+        for fallback_tag, fallback in (("li", "ListParagraph"), ("caption", "Caption")):
+            if style is None and tag == fallback_tag and self.styles and fallback in self.styles:
+                style = fallback
         if self.known(style):
             p.set("class", style)
-        key = node.get("data-list") or list_key
+        key = (node.get("data-list") if node is not None else None) or list_key
         if key:
             m = re.fullmatch(r"(\d+)-(\d+)", key)
             if m and m.group(1) in self.list_ids:
@@ -836,8 +962,121 @@ class _Builder:
             p.set("style", self._style(own))
         self.place(p)
         self.start_paragraph()
-        self.inline(_nodes(node), p, runs, None, None)
+        self.pre = pre
+        self.inline(nodes if nodes is not None else _nodes(node), p, runs, None, None)
+        self.pre = False
         self.end_paragraph()
+
+    def list(self, node, dst, level, number):
+        """<ul> / <ol>: every <ol> that is not inside another one is a new list
+        that starts again at 1 (or at its start attribute)."""
+        tag, level = local(node), min(level, 8)
+        style = self.style_of(node)
+        if tag == "ol":
+            css = {n.lower(): v.strip().lower() for n, v in parse_style(style)}
+            fmt = OL_TYPES.get(node.get("type") or "") or OL_TYPES.get(css.get("list-style-type", ""))
+            start = node.get("start") if (node.get("start") or "").isdigit() else None
+            fresh = number is None
+            if fresh:
+                number = self.numbering.number("ol")
+            if fresh or fmt or start:
+                self.numbering.override(number, level, start or "1", fmt)
+            current = number
+        else:
+            current = self.numbering.bullets()
+        self.inherited.append(self.passed_on(style))
+        for item in node:
+            kind = local(item)
+            if kind == "li":
+                own = [n for n in _nodes(item)
+                       if isinstance(n, str) or local(n) not in ("ul", "ol")]
+                if any(not isinstance(n, str) or n.strip() for n in own):
+                    self.paragraph(item, dst, "%s-%d" % (current, level), nodes=own)
+                for sub in item:
+                    if local(sub) in ("ul", "ol"):
+                        self.list(sub, dst, level + 1, number if tag == "ol" else None)
+            elif kind in ("ul", "ol"):
+                self.list(item, dst, level + 1, number if tag == "ol" else None)
+            elif kind:
+                self.blocks(item, dst)
+        self.inherited.pop()
+
+    def table(self, node, dst):
+        for child in node:
+            if local(child) == "caption" and "".join(child.itertext()).strip():
+                self.paragraph(child, dst)
+        table = etree.SubElement(dst, "table")
+        style = next((c for c in (node.get("class") or "").split()
+                      if c not in self.css_classes or (self.styles and c in self.styles)), None)
+        if self.known(style):
+            table.set("class", style)
+        css = self.style_of(node)
+        if (node.get("border") or "0").strip() not in ("0", ""):
+            line = "0.5pt solid #000000"
+            css = "border:%s;--w-border-insideH:%s;--w-border-insideV:%s;%s" % (line, line, line, css)
+        own, _runs = self.decls(css, "tbl")
+        if own:
+            table.set("style", self._style(own))
+        spans = {}                 # grid column -> cells a rowspan still covers
+
+        def rows(container, head=False):
+            for child in container:
+                tag = local(child)
+                if tag in ("thead", "tbody", "tfoot"):
+                    rows(child, tag == "thead")
+                elif tag == "tr":
+                    self.row(child, table, spans, head)
+
+        self.inherited.append(self.passed_on(css))
+        rows(node)
+        self.inherited.pop()
+
+    def row(self, node, table, spans, head=False):
+        tr = etree.SubElement(table, "tr")
+        css = self.style_of(node)
+        own, _runs = self.decls(css, "tr")
+        if head:
+            own.append(("--%s-tblHeader" % self.pw, "1"))
+        if own:
+            tr.set("style", self._style(own))
+        at = [0]
+
+        def carried():             # cells covered by a rowspan from a row above
+            while at[0] in spans:
+                left, width, decls = spans[at[0]]
+                merged = etree.SubElement(tr, "td")
+                merged.set("style", self._style(decls + [("--%s-vMerge" % self.pw, "1")]))
+                if left <= 1:
+                    del spans[at[0]]
+                else:
+                    spans[at[0]] = (left - 1, width, decls)
+                at[0] += width
+
+        self.inherited.append(self.passed_on(css))
+        for cell in node:
+            if local(cell) not in ("td", "th"):
+                continue
+            carried()
+            td = etree.SubElement(tr, "td")
+            cell_css = self.style_of(cell)
+            own, _runs = self.decls(cell_css, "tc")
+            span = cell.get("colspan") or ""
+            width = int(span) if span.isdigit() and int(span) > 1 else 1
+            if width > 1 and not any(n == "--w-gridSpan-val" for n, _v in own):
+                own.append(("--%s-gridSpan-val" % self.pw, span))
+            down = cell.get("rowspan") or ""
+            if down.isdigit() and int(down) > 1:
+                spans[at[0]] = (int(down) - 1, width, list(own))
+                own = own + [("--%s-vMerge-val" % self.pw, "restart")]
+            if own:
+                td.set("style", self._style(own))
+            self.inherited.append(self.passed_on(cell_css))
+            self.blocks(cell, td)
+            self.flush_objects(td)
+            self.inherited.pop()
+            at[0] += width
+        carried()
+        self.inherited.pop()
 
     # ---- objects kept from the template
 
@@ -894,43 +1133,6 @@ class _Builder:
         etree.SubElement(holder, "x-ml").set("data-x", jdump(to_json(deepcopy(obj))))
         return True
 
-    def table(self, node, dst):
-        table = etree.SubElement(dst, "table")
-        style = next(iter((node.get("class") or "").split()), None)
-        if self.known(style):
-            table.set("class", style)
-        own, _runs = self.decls(node.get("style"), "tbl")
-        if own:
-            table.set("style", self._style(own))
-
-        def rows(container):
-            for child in container:
-                tag = local(child)
-                if tag in ("thead", "tbody", "tfoot"):
-                    rows(child)
-                elif tag == "tr":
-                    self.row(child, table)
-
-        rows(node)
-
-    def row(self, node, table):
-        tr = etree.SubElement(table, "tr")
-        own, _runs = self.decls(node.get("style"), "tr")
-        if own:
-            tr.set("style", self._style(own))
-        for cell in node:
-            if local(cell) not in ("td", "th"):
-                continue
-            td = etree.SubElement(tr, "td")
-            own, _runs = self.decls(cell.get("style"), "tc")
-            span = cell.get("colspan") or ""
-            if span.isdigit() and int(span) > 1 and not any(n == "--w-gridSpan-val" for n, _v in own):
-                own.append(("--%s-gridSpan-val" % self.pw, span))
-            if own:
-                td.set("style", self._style(own))
-            self.blocks(cell, td)
-            self.flush_objects(td)
-
     # ---- inline content, flattened into runs
 
     def start_paragraph(self):
@@ -955,6 +1157,14 @@ class _Builder:
         return self.cur[2]
 
     def text(self, text, target, key, decls, style):
+        if self.pre:                    # <pre>: line breaks and spaces are kept
+            span = self.run(target, key, decls, style)
+            for i, line in enumerate(text.strip("\n").split("\n")):
+                if i:
+                    etree.SubElement(span, "br")
+                obj, attr = (span[-1], "tail") if len(span) else (span, "text")
+                setattr(obj, attr, (getattr(obj, attr) or "") + line)
+            return
         text = NEWLINES.sub(MARK, text)
         if not self.holders:
             text = text.lstrip(MARK)
@@ -988,6 +1198,24 @@ class _Builder:
                     self.image(node, self.run(target, key, decls, style))
             elif tag == "img":
                 self.image(node, self.run(target, key, decls, style))
+            elif tag == "input":
+                kind = (node.get("type") or "text").lower()
+                if kind in ("checkbox", "radio"):
+                    self.text("\u2611" if node.get("checked") is not None else "\u2610",
+                              target, key, decls, style)
+                elif kind in ("text", "date", "number", "email") and node.get("value"):
+                    self.text(node.get("value"), target, key, decls, style)
+            elif tag in ("del", "ins") and local(target) == "p":
+                # a real tracked change, so it can be accepted or rejected in Word
+                self.changes += 1
+                wrapper = etree.SubElement(target, tag)
+                wrapper.set("data-w", tag)
+                wrapper.set("data-a", jdump({self.pw + ":id": str(9000 + self.changes),
+                                             self.pw + ":author": "Assistant"}))
+                own, _runs = self.decls(self.style_of(node), "r")
+                self.cur = None
+                self.inline(_nodes(node), wrapper, decls + own, style, object())
+                self.cur = None
             elif tag == "a" and node.get("href") and local(target) == "p":
                 href = node.get("href")
                 wrapper = etree.SubElement(target, "a")
@@ -1002,10 +1230,10 @@ class _Builder:
                 self.inline(_nodes(node), wrapper, decls, link, object())
                 self.cur = None
             else:
-                own, _runs = self.decls(node.get("style"), "r")
+                own, _runs = self.decls(self.style_of(node), "r")
                 named = next((c for c in classes if c != "docx-tab"), None)
                 named = named if named and self.known(named) else style
-                merged = decls + IMPLIED.get(tag, []) + own
+                merged = decls + self.implied.get(tag, []) + own
                 inner = object()         # runs never merge across elements
                 if not (node.text or len(node)) and merged:
                     self.run(target, inner, merged, named)      # formatting of an empty line
@@ -1045,6 +1273,18 @@ class _Builder:
             cx=round(size[0] * 12700), cy=round(size[1] * 12700), n=5000 + self.images, rid=rid))
         etree.SubElement(run, "img").set("data-x", jdump(to_json(drawing)))
 
+    def _override(self, part_name, content_type):
+        root = etree.fromstring(self.parts["[Content_Types].xml"])
+        ns = etree.QName(root).namespace
+        override = etree.SubElement(root, "{%s}Override" % ns)
+        override.set("PartName", part_name)
+        override.set("ContentType", content_type)
+        self.parts["[Content_Types].xml"] = _serialize(root)
+
+    def save(self):
+        self.numbering.save(posixpath.dirname(self.doc), self.rels, self._override)
+        self.rels.save(self.parts)
+
     def _content_type(self, ext, mime):
         root = etree.fromstring(self.parts["[Content_Types].xml"])
         ns = etree.QName(root).namespace
@@ -1083,6 +1323,9 @@ def _finish(body):
     for r in list(body.iter(W_R)):
         if all(c.tag == W_RPR for c in r):
             r.getparent().remove(r)
+    for change in body.iter(w("del")):
+        for t in list(change.iter(W_T)):
+            t.tag = w("delText")
     for tbl in list(body.iter(w("tbl"))):
         pr = tbl.find(w("tblPr"))
         if pr is None:
@@ -1132,11 +1375,15 @@ def plain_html_to_docx(html, template_parts):
     scope = scope_of(root)
     builder = _Builder(parts, doc, scope, warn, _simplify(deepcopy(root)))
 
+    html = clean_model_output(html, warn)
     page = parse_html(html)
+    builder.css_classes = apply_style_blocks(page, local)
     start = next((el for el in page.iter() if local(el) == "body"), None)
     if start is None:                   # a bare fragment such as one <table>
         start = etree.Element("body")
         start.append(page)
+    for outer in reversed([start] + list(start.iterancestors())):
+        builder.inherited.append(builder.passed_on(builder.style_of(outer)))
     sections = [el for el in start.iter()
                 if local(el) == "div" and "docx-section" in (el.get("class") or "").split()]
     sectioned = bool(sections)
@@ -1165,7 +1412,7 @@ def plain_html_to_docx(html, template_parts):
     _finish(body)
     if final is not None:
         body.append(final)
-    builder.rels.save(parts)
+    builder.save()
     parts[doc] = _serialize(root)
     warn += html_text_reached(html, parts)
     return parts, warn

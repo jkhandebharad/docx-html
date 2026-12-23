@@ -197,9 +197,9 @@ def test_text_check_on_the_way_back(rich_docx):
     template = read_docx(rich_docx)
     good = "<p>kept</p><table><tr><td>cell</td></tr></table>"
     assert plain_html_to_docx(good, template)[1] == []
-    bad = "<p>kept</p><table><caption>Lost caption</caption><tr><td>cell</td></tr></table>"
-    _parts, warnings = plain_html_to_docx(bad, template)
-    assert len(warnings) == 1 and "Lostcaption" in warnings[0]
+    bad = "<div><p>kept</p><table><tr><span>Lost words</span><td>cell</td></tr></table></div>"
+    _parts, warnings = plain_html_to_docx(bad, template)       # text outside any cell
+    assert len(warnings) == 1 and "Lostwords" in warnings[0]
 
 
 def test_check_command(rich_docx, tmp_path, capsys):

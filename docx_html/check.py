@@ -27,7 +27,8 @@ APART = {w("del"), w("moveFrom"), w("pict"), w("drawing"), w("object"), w("rPr")
 AS_TEXT = {w("tab"): "\t", w("ptab"): "\t", w("br"): "\n", w("cr"): "\n",
            w("noBreakHyphen"): "\u2011", w("softHyphen"): "\u00ad"}
 HTML_PARAGRAPHS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "li"}
-HTML_APART = {"script", "style", "head", "title", "header", "footer", "x-ml"}
+# <del> is a deleted tracked change: its text is not part of the result.
+HTML_APART = {"script", "style", "head", "title", "header", "footer", "x-ml", "del"}
 
 
 def _clean(text):

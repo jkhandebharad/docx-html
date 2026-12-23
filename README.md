@@ -54,6 +54,26 @@ Going back, object 1 and 2 are copied from the template. The text inside a
 is placed as it is in the template. If the template has no object with that
 number, the text is kept as ordinary paragraphs and a warning says so.
 
+### HTML written by a model
+
+The way back also reads ordinary HTML, so a model does not have to copy our
+exact shape. `tests/test_llm_edits.py` holds 78 requests a lawyer might make,
+each as the HTML a model would write. What is understood:
+
+- Inline CSS, `<style>` blocks (tag, `.class`, `#id` and descendant
+  selectors), and old attributes such as `align`, `bgcolor` and `border="1"`
+- `<del>` / `<ins>` become real tracked changes; `<s>` is strike-through
+- `<ol>` restarts at 1 each time and honours `start` and `type`; nested lists
+  become levels; list definitions are created if the template has none
+- Tables: `colspan`, `rowspan`, `<th>` bold, `<thead>` as a repeating header
+  row, `<caption>`, widths in % or lengths, cell alignment and colours
+- Page breaks from `page-break-before`, `break-after` or `<br class="page-break">`
+- A code fence or a remark around the HTML is left out, with a warning
+
+A prompt still has to rule out what HTML cannot express: footnotes, a table
+of contents, page orientation, and edits to the header or footer (those come
+from the template).
+
 ### Checking new documents
 
 Word files can hold things this project has not met yet, so every plain

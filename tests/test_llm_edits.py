@@ -131,49 +131,13 @@ case("float right date", '<p style="float:right">May 1</p>', has('w:val="right"'
 
 
 GAPS = {
-    'damages table, amounts right-aligned in cell': 'warned',
-    'bold total row via <th>': 'silent',
-    'merged cells rowspan': 'silent',
-    'table border via border=1 attribute': 'silent',
-    'table borders via <style> td{border}': 'silent',
-    'table width 100%': 'warned',
-    'column widths in %': 'warned',
-    'status cell colour (report)': 'warned',
-    'cell vertical-align middle': 'warned',
-    'table caption text kept': 'warned',
-    'header row repeats (thead)': 'silent',
-    '<mark> highlight': 'silent',
-    'strike via <s>': 'silent',
-    'strike via CSS line-through': 'warned',
-    'redline <del>/<ins> shown as changes': 'silent',
-    'small caps': 'warned',
-    'font-size in em': 'warned',
-    'colour name darkblue': 'warned',
-    'colour rgba()': 'warned',
-    '<font color> legacy tag': 'silent',
-    'styling only in <style> class': 'warned',
-    'line-height in pt (exact)': 'warned',
-    'block quote margins': 'silent',
-    'centre via <center>': 'silent',
-    'align attribute': 'silent',
-    'page break before exhibit (CSS)': 'warned',
-    'page break via div break-after': 'silent',
-    'keep heading with next': 'warned',
-    'horizontal rule <hr>': 'silent',
-    '<pre> keeps line breaks': 'silent',
-    'nested list level': 'silent',
-    'two separate ol restart at 1': 'silent',
-    'ol start=5': 'silent',
-    'ol type=a lettered': 'silent',
-    'image by URL': 'warned',
+    # Nothing in the HTML says these are meant; the prompt has to rule them out.
     'footnote written as sup + note': 'silent',
-    "page number 'Page X of Y'": 'warned',
     'table of contents request': 'silent',
-    'markdown fence around HTML': 'silent',
-    'chatty preface before HTML': 'silent',
-    'form inputs (checkbox/text)': 'silent',
-    'header/footer written in HTML': 'silent',
     'landscape section for wide table': 'silent',
+    'image by URL': 'warned',
+    "page number 'Page X of Y'": 'warned',
+    'header/footer written in HTML': 'warned',
     'float right date': 'warned',
 }
 
@@ -192,7 +156,7 @@ def template(tmp_path_factory):
 @pytest.mark.parametrize("name,html,checks", CASES, ids=[c[0] for c in CASES])
 def test_model_written_html(name, html, checks, template):
     parts, warnings = plain_html_to_docx(html, template)
-    xml = parts["word/document.xml"].decode("utf-8")
+    xml = (parts["word/document.xml"] + parts.get("word/numbering.xml", b"")).decode("utf-8")
     buffer = io.BytesIO()
     write_docx(parts, buffer)
     buffer.seek(0)
@@ -203,3 +167,51 @@ def test_model_written_html(name, html, checks, template):
     else:
         assert not worked, "this gap is closed: remove it from GAPS"
         assert bool(warnings) == (GAPS[name] == "warned")
+
+
+def test_lists_work_when_the_template_has_none(template):
+    parts = {k: v for k, v in template.items() if k != "word/numbering.xml"}
+    rels = "word/_rels/document.xml.rels"
+    parts[rels] = re.sub(rb"<Relationship [^>]*numbering[^>]*/>", b"", parts[rels])
+    parts["[Content_Types].xml"] = re.sub(rb"<Override [^>]*numbering[^>]*/>", b"",
+                                          parts["[Content_Types].xml"])
+    out, warnings = plain_html_to_docx("<ul><li>a</li></ul><ol><li>b</li></ol>", parts)
+    assert warnings == []
+    assert out["word/document.xml"].count(b"<w:numPr>") == 2
+    assert b'w:val="bullet"' in out["word/numbering.xml"]
+    assert b"numbering.xml" in out[rels] and b"numbering+xml" in out["[Content_Types].xml"]
+    buffer = io.BytesIO()
+    write_docx(out, buffer)
+    buffer.seek(0)
+    assert [p.text for p in Document(buffer).paragraphs] == ["a", "b"]
+
+
+def test_model_remarks_are_left_out_and_reported(template):
+    html = "Sure! Here is the letter:\n```html\n<p>Body</p>\n```\nLet me know if you want changes."
+    parts, warnings = plain_html_to_docx(html, template)
+    assert b"Body" in parts["word/document.xml"] and b"Let me know" not in parts["word/document.xml"]
+    assert len(warnings) == 1 and "Let me know" in warnings[0]
+
+
+def test_page_style_rules_reach_the_text(template):
+    html = """<html><head><style>
+      body { font-family: Georgia; font-size: 11pt }
+      .report td.num { text-align: right; color: #C00000 }
+      @media print { p { color: blue } }
+    </style></head><body><p>Plain</p>
+    <table class="report"><tr><td>Fees</td><td class="num">$10</td></tr></table></body></html>"""
+    parts, warnings = plain_html_to_docx(html, template)
+    xml = parts["word/document.xml"].decode("utf-8")
+    assert warnings == []
+    # three paragraphs; each has the formatting on its run and on its paragraph mark
+    assert xml.count('w:ascii="Georgia"') == 6 and xml.count('<w:sz w:val="22"/>') == 6
+    assert xml.count('<w:jc w:val="right"/>') == 1 and xml.count('w:val="C00000"') == 2  # run + mark
+    assert "0000FF" not in xml
+
+
+def test_redline_is_a_real_tracked_change(template):
+    parts, warnings = plain_html_to_docx("<p>pay <del>$5</del><ins>$9</ins></p>", template)
+    xml = parts["word/document.xml"].decode("utf-8")
+    assert warnings == []
+    assert re.search(r"<w:del [^>]*><w:r><w:delText>\$5</w:delText></w:r></w:del>", xml)
+    assert re.search(r"<w:ins [^>]*><w:r><w:t>\$9</w:t></w:r></w:ins>", xml)
