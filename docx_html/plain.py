@@ -29,6 +29,7 @@ from copy import deepcopy
 
 from lxml import etree
 
+from .check import docx_paragraphs, html_paragraphs, html_text_reached, missing_text
 from .css import CODECS, COMPLEX_OWNER, OWNER, Toggle, parse_style, sort_ppr
 from .package import find_rel, main_part
 from .to_docx import Ctx, dec_blocks, local, parse_html
@@ -356,6 +357,7 @@ def _targets(parts, part):
 
 def docx_to_plain_html(parts):
     """Returns (html text, notes about content that was left out)."""
+    source = parts
     parts = dict(parts)
     doc = main_part(parts)
     root = etree.fromstring(parts[doc], parser())
@@ -456,6 +458,7 @@ def docx_to_plain_html(parts):
     out = "<!DOCTYPE html>\n" + etree.tostring(html, encoding="unicode", method="html")
     notes = ["left out %d x %s (no plain HTML form yet)" % (n, tag)
              for tag, n in left_out.most_common()]
+    notes += missing_text(docx_paragraphs(source), html_paragraphs(out))
     return out, notes
 
 
@@ -1161,4 +1164,5 @@ def plain_html_to_docx(html, template_parts):
         body.append(final)
     builder.rels.save(parts)
     parts[doc] = _serialize(root)
+    warn += html_text_reached(html, parts)
     return parts, warn

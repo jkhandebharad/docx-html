@@ -1,8 +1,9 @@
-"""Command line: python -m docx_html {to-html,to-docx,roundtrip} ..."""
+"""Command line: python -m docx_html {to-html,to-docx,roundtrip,check} ..."""
 import argparse
+import os
 import sys
 
-from . import (compare_packages, coverage_report, docx_to_html, docx_to_plain_html,
+from . import (check_document, compare_packages, coverage_report, docx_to_html, docx_to_plain_html,
                html_to_docx, plain_html_to_docx, write_docx)
 from .package import load as read_docx
 
@@ -23,6 +24,9 @@ def main(argv=None):
                         "page setup, styles and numbering")
     p = sub.add_parser("roundtrip", help="docx -> html -> docx, then compare every part")
     p.add_argument("docx", nargs="+")
+    p = sub.add_parser("check", help="try both modes on Word files or folders of them and "
+                                     "report anything that does not come through")
+    p.add_argument("paths", nargs="+")
     p = sub.add_parser("serve", help="open a local web page for converting files")
     p.add_argument("--port", type=int, default=8765)
     args = ap.parse_args(argv)
@@ -31,6 +35,9 @@ def main(argv=None):
         from .server import serve
         serve(args.port)
         return 0
+
+    if args.cmd == "check":
+        return check(args.paths)
 
     if args.cmd == "to-html" and args.plain:
         text, notes = docx_to_plain_html(read_docx(args.docx))
@@ -71,6 +78,33 @@ def main(argv=None):
             print("  diff:", d)
         failed += bool(diffs)
     return 1 if failed else 0
+
+
+def check(paths):
+    files = []
+    for path in paths:
+        if os.path.isdir(path):
+            for folder, _dirs, names in sorted(os.walk(path)):
+                files += [os.path.join(folder, n) for n in sorted(names)
+                          if n.lower().endswith((".docx", ".docm", ".dotx"))
+                          and not n.startswith("~$")]
+        else:
+            files.append(path)
+    bad = 0
+    for path in files:
+        try:
+            problems = check_document(read_docx(path))
+        except Exception as error:      # one unreadable file must not stop the batch
+            problems = ["could not be converted: %s: %s" % (type(error).__name__, error)]
+        if problems:
+            bad += 1
+            print("PROBLEM  %s" % path)
+            for message in problems:
+                print("    " + message)
+        else:
+            print("ok       %s" % path)
+    print("%d file(s) checked, %d with problems" % (len(files), bad))
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

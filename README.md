@@ -54,6 +54,23 @@ Going back, object 1 and 2 are copied from the template. The text inside a
 is placed as it is in the template. If the template has no object with that
 number, the text is kept as ordinary paragraphs and a warning says so.
 
+### Checking new documents
+
+Word files can hold things this project has not met yet, so every plain
+conversion is followed by a text check: the text of the document is compared
+with the text of the HTML (and, going back, the text of the HTML with the
+text of the new document). Anything that did not come through is added to the
+notes or warnings, with the start of the first affected paragraph.
+
+To try a whole batch before relying on it:
+
+```bash
+python -m docx_html check path/to/folder
+```
+
+Each file is run through both modes and listed as `ok` or `PROBLEM` with the
+reason; the command exits with 1 if any file has a problem.
+
 ## How it stays lossless
 
 Every OOXML construct is written to HTML at one of three levels. All three are

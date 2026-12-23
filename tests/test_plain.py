@@ -174,3 +174,39 @@ def test_element_characters_borders_and_cell_padding(shapes_docx):
     assert '<w:top w:val="nil"' in xml and "<w:tcMar>" in xml and "<w:tblCellMar>" in xml
     assert '<w:rFonts w:ascii="Wingdings"' in xml
     assert opened(parts).paragraphs[2].text.startswith("1.\tTabbed\u2011word")
+
+
+def test_text_check_reports_text_that_did_not_come_through(rich_docx):
+    from docx_html import check_document
+    parts = dict(read_docx(rich_docx))
+    assert check_document(parts) == []
+    xml = parts["word/document.xml"].decode("utf-8")
+    at = xml.index(">", xml.index("<w:body")) + 1
+    ruby = ('<w:p><w:r><w:t>before </w:t></w:r><w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>top</w:t>'
+            '</w:r></w:rt><w:rubyBase><w:r><w:t>BASEWORD</w:t></w:r></w:rubyBase></w:ruby></w:r></w:p>')
+    parts["word/document.xml"] = (xml[:at] + ruby + xml[at:]).encode("utf-8")
+    html, notes = docx_to_plain_html(parts)
+    assert "BASEWORD" not in html                    # no plain form for this yet ...
+    assert any(n.startswith("text check: 1 paragraph(s)") and "before" in n for n in notes)
+    problems = check_document(parts)                 # ... and the check says so
+    assert any("text check" in p for p in problems)
+    assert not any(p.startswith("exact copy") for p in problems)
+
+
+def test_text_check_on_the_way_back(rich_docx):
+    template = read_docx(rich_docx)
+    good = "<p>kept</p><table><tr><td>cell</td></tr></table>"
+    assert plain_html_to_docx(good, template)[1] == []
+    bad = "<p>kept</p><table><caption>Lost caption</caption><tr><td>cell</td></tr></table>"
+    _parts, warnings = plain_html_to_docx(bad, template)
+    assert len(warnings) == 1 and "Lostcaption" in warnings[0]
+
+
+def test_check_command(rich_docx, tmp_path, capsys):
+    from docx_html.__main__ import main
+    assert main(["check", str(rich_docx)]) == 0
+    broken = tmp_path / "broken.docx"
+    broken.write_bytes(b"not a word file")
+    assert main(["check", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert "ok " in out and "PROBLEM" in out and "1 file(s) checked, 1 with problems" in out
