@@ -78,12 +78,13 @@ textarea.field{resize:vertical;min-height:70px} textarea.code{font:12px/1.5 ui-m
 [hidden]{display:none!important}
 </style></head><body>
 <header class="top">
-  <div><h1>docx-html converter</h1><p>Runs on this computer only. Files are not stored or sent anywhere.</p></div>
+  <div><h1>docx-html converter</h1><p>Runs on this computer only. Files on this page are not stored or sent anywhere.</p></div>
   <div class="tabs" role="tablist" aria-label="Conversion direction">
     <button role="tab" id="tab-docx" aria-controls="work-docx" aria-selected="true">Word &rarr; HTML</button>
     <button role="tab" id="tab-html" aria-controls="work-html" aria-selected="false">HTML &rarr; Word</button>
     <button role="tab" id="tab-ids" aria-controls="work-ids" aria-selected="false">Edit by IDs</button>
   </div>
+  <a class="btn secondary" href="/chat">AI chat</a>
 </header>
 
 <div class="work" id="work-docx" role="tabpanel" aria-labelledby="tab-docx">

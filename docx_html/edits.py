@@ -31,7 +31,7 @@ from lxml import etree
 from .css import HEX6, HIGHLIGHT, Stats, _font_to, encode_bag, parse_style, sort_ppr
 from .loose import OL_TYPES
 from .numbering import Numbering, _val
-from .package import find_rel, main_part
+from .package import find_rel, main_part, rels_for
 from .plain import (BLOCK, MATH, OBJECT_TAGS, RPR_ORDER, _Builder, _finish, _serialize, _sort,
                     _targets)
 from .styles_css import styles_css, theme_css
@@ -58,6 +58,7 @@ HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 OUR_CLASSES = {"docx-tab", "page-break"}
 OBJECT_CHAR = "\ufffc"            # stands for a kept item in the text of a paragraph
 ACTIONS = ("replace", "insert_after", "insert_before", "delete")
+ROW_ACTIONS = ("insert_row_after", "insert_row_before", "delete_row")
 
 INSTRUCTIONS = """\
 You are given part of a Word document as HTML. Every block has an id.
@@ -72,6 +73,11 @@ Answer with JSON only, listing just the blocks that must change:
 - "replace" needs exactly one paragraph and changes one paragraph. Return its
   whole text. To add paragraphs use "insert_after" or "insert_before".
 - To change a table, replace the paragraphs inside its cells (b5.1, b5.2 ...).
+- To add a table row, name any paragraph in the row it should look like and give
+  one text per cell: {"action": "insert_row_after", "id": "b5.3", "cells":
+  ["<p>Travel</p>", "<p>$40</p>"]}. "insert_row_before" and "delete_row" (no
+  cells) work the same way.
+- <header> and <footer> blocks (ids such as h1-b1) are changed like any other.
 - Keep every <img id="..."> of a paragraph you replace, unchanged, exactly once.
 - Use only classes that already appear in the document. Do not write ids on
   new paragraphs.
@@ -534,28 +540,34 @@ class _FragmentBuilder(_Builder):
 
 
 class Editor:
-    def __init__(self, parts):
+    def __init__(self, parts, part=None, prefix=""):
+        """part: a header or footer to edit in place of the body; its ids start with prefix."""
         self.parts = dict(parts)
-        self.doc = main_part(self.parts)
+        self.part, self.prefix = part, prefix
+        main = main_part(self.parts)
+        self.doc = part or main
         if self.doc not in self.parts:
             raise ValueError("this is not a Word document")
         source = self.parts[self.doc]
         self.version = hashlib.sha256(source).hexdigest()[:8]
         self.root = etree.fromstring(source, parser())
-        self.body = self.root.find(w("body"))
+        self.body = self.root if part else self.root.find(w("body"))
         if self.body is None:
             raise ValueError("the document has no body")
         self.changed = False
-        name = find_rel(self.parts, self.doc, "/styles")
+        name = find_rel(self.parts, main, "/styles")
         found = etree.fromstring(self.parts[name], parser()).iter(w("style")) if name else ()
         self.styles = {s.get(w("styleId")): s for s in found if s.get(w("styleId"))}
-        self.numbering = Numbering(self.parts, self.doc, self.styles)
+        self.numbering = Numbering(self.parts, main, self.styles)
         self.blocks, self.ids, self.locked = {}, {}, {}
         self.next = 1
         for el in self._children(self.body):
-            self._add(el, "b%d" % self.next)
-            self.next += 1
+            self._add(el, self._name())
         self._lock()
+
+    def _name(self):
+        self.next += 1
+        return "%sb%d" % (self.prefix, self.next - 1)
 
     # ---- ids
 
@@ -704,12 +716,14 @@ class Editor:
                 self._block(section)
                 raise EditError("%s does not start a section; see the outline" % section)
             first, last = entry["id"], entry["last"]
-        labels = self.numbering.labels(self.body)
-        used, lines = set(), []
-        for el in self._between(first, last):
-            lines.append(self._block_html(el, labels, used))
+        used = set()
+        lines = self._lines(first, last, used)
         return "<main data-doc=\"%s\">\n%s%s\n</main>\n" % (
             self.version, self._style_guide(used), "\n".join(lines))
+
+    def _lines(self, first, last, used):
+        labels = self.numbering.labels(self.body)
+        return [self._block_html(el, labels, used) for el in self._between(first, last)]
 
     def _block_html(self, el, labels, used):
         name = self.ids[el]
@@ -862,15 +876,21 @@ class Editor:
                     raise EditError("an edit must be an object")
                 action, name, html = edit.get("action"), edit.get("id"), edit.get("html")
                 result.update(action=action, id=name)
-                if action not in ACTIONS:
-                    raise EditError("unknown action \"%s\"; use %s" % (action, ", ".join(ACTIONS)))
-                if action != "delete" and not isinstance(html, str):
+                if action not in ACTIONS + ROW_ACTIONS:
+                    raise EditError("unknown action \"%s\"; use %s"
+                                    % (action, ", ".join(ACTIONS + ROW_ACTIONS)))
+                if action in ACTIONS and action != "delete" and not isinstance(html, str):
                     raise EditError("\"%s\" needs html" % action)
                 el = self._block(name)
                 if action == "replace":
                     result.update(self._replace(name, el, html))
                 elif action == "delete":
                     result.update(self._delete(name, el))
+                elif action == "delete_row":
+                    result.update(self._delete_row(name, el))
+                elif action in ROW_ACTIONS:
+                    result.update(self._insert_row(name, el, edit.get("cells"),
+                                                   action == "insert_row_after", tails))
                 else:
                     result.update(self._insert(name, el, html, action == "insert_after",
                                                edit.get("like"), tails))
@@ -897,6 +917,8 @@ class Editor:
             for name in (el.get("class") or "").split() if isinstance(el.tag, str) else ():
                 if name not in self.styles and name not in OUR_CLASSES:
                     raise EditError("the document has no style \"%s\"" % name)
+        if self.part and next(holder.iter("ul", "ol"), None) is not None:
+            raise EditError("a header or footer cannot hold a list")
         for el in holder.iter(*HEADINGS):
             if not el.get("class"):
                 style = self._heading_style(int(el.tag[1]))
@@ -930,7 +952,7 @@ class Editor:
         builder.save()
         self.parts = builder.parts
         if builder.numbering.changed:
-            self.numbering = Numbering(self.parts, self.doc, self.styles)
+            self.numbering = Numbering(self.parts, main_part(self.parts), self.styles)
 
     def _lock_changes(self, el):
         """New tracked changes are for a person to accept or reject."""
@@ -1070,10 +1092,9 @@ class Editor:
             tails[name] = made[-1]
         new_ids = []
         for child in made:
-            new_ids.append("b%d" % self.next)
+            new_ids.append(self._name())
             self._add(child, new_ids[-1])
             self._lock_changes(child)
-            self.next += 1
         return {"new_ids": new_ids, "after": "\n".join(self.text(i) for i in new_ids),
                 "warnings": warn}
 
@@ -1148,6 +1169,9 @@ class Editor:
             raise EditError("%s cannot be deleted: it ends a section and holds its page setup" % name)
         parent = el.getparent()
         others = [c for c in parent if c is not el and (c.tag in (W_P, W_TBL) or c.tag in WRAPPERS)]
+        if self.part and not others:
+            raise EditError("%s cannot be deleted: a header or footer needs a paragraph; "
+                            "replace it with an empty <p></p> instead" % name)
         if parent is not self.body:
             if not others or (parent.tag == W_TC and others[-1].tag != W_P):
                 raise EditError("%s cannot be deleted: its cell or content control needs a "
@@ -1174,6 +1198,138 @@ class Editor:
             if child in self.ids:
                 self.blocks[self.ids.pop(child)] = None
         return {"before": before, "warnings": warn}
+
+
+    # ---- table rows
+
+    def _row(self, name, el):
+        row = next((a for a in el.iterancestors() if a.tag == W_TR), None) if el.tag == W_P else None
+        if row is None:
+            raise EditError("%s is not inside a table; name a paragraph of the row" % name)
+        for p in row.iter(W_P):
+            if p in self.locked:
+                raise EditError("the row of %s cannot be used: %s" % (name, self.locked[p]))
+        if next(row.iter(w("vMerge")), None) is not None:
+            raise EditError("the row of %s has cells merged with other rows; "
+                            "replace the whole table instead" % name)
+        table = next(a for a in row.iterancestors() if a.tag == W_TBL)
+        return table, row, next(cells for r, cells in self._rows(table) if r is row)
+
+    def _forget(self, root):
+        for child in root.iter(W_P, W_TBL):
+            if child in self.ids:
+                self.blocks[self.ids.pop(child)] = None
+
+    def _insert_row(self, name, el, htmls, after, tails):
+        table, row, cells = self._row(name, el)
+        if not isinstance(htmls, list) or not all(isinstance(h, str) for h in htmls):
+            raise EditError("\"cells\" must be a list with the html of every cell")
+        if len(htmls) != len(cells):
+            raise EditError("the row of %s has %d cells, but %d were given"
+                            % (name, len(cells), len(htmls)))
+        new = deepcopy(row)
+        new.tail = None
+        for key in list(new.attrib):
+            if split(key)[1] in ("paraId", "textId"):
+                del new.attrib[key]
+        for mark in list(new.iter(w("tblHeader"))):     # a copy of a heading row is a normal row
+            mark.getparent().remove(mark)
+        where = tails.get(("row", row), row) if after else row
+        if where.getparent() is None:
+            where = row
+        (where.addnext if after else where.addprevious)(new)
+        new_ids, warn, made = [], [], []
+        try:
+            for cell, html in zip(next(c for r, c in self._rows(table) if r is new), htmls):
+                p = next(iter(cell.iter(W_P)), None)
+                kept = [c for c in cell if c.tag == w("tcPr")]
+                for child in list(cell):
+                    if child not in kept:
+                        cell.remove(child)
+                if p is None:
+                    p = etree.Element(W_P)
+                p.tail = None
+                for key in list(p.attrib):
+                    if split(key)[1] in ("paraId", "textId"):
+                        del p.attrib[key]
+                cell.append(p)
+                write_items(p, [i for i in read_items(p) if i.kind == "text"])
+                new_ids.append(self._name())
+                self._add(p, new_ids[-1])
+                result = self._replace(new_ids[-1], p, html)
+                made.append(result["after"])
+                warn += result["warnings"]
+        except (EditError, ValueError, etree.LxmlError):
+            self._forget(new)
+            new.getparent().remove(new)
+            raise
+        if after:
+            tails[("row", row)] = new
+        return {"new_ids": new_ids, "after": " | ".join(made), "warnings": warn}
+
+    def _delete_row(self, name, el):
+        table, row, cells = self._row(name, el)
+        if sum(1 for _ in self._rows(table)) == 1:
+            raise EditError("%s is in the only row; delete the table instead" % name)
+        before = " | ".join(" ".join(readable(read_items(p)) for p in c.iter(W_P)) for c in cells)
+        for mark in list(row.iter(*RANGES)):
+            other = [m for m in self.body.iter(*RANGES) if m is not mark
+                     and RANGES[m.tag][0] == RANGES[mark.tag][0] and m.get(w("id")) == mark.get(w("id"))
+                     and row not in m.iterancestors()]
+            if other:
+                raise EditError("the row of %s cannot be deleted: a bookmark or comment "
+                                "reaches beyond it" % name)
+        self._forget(row)
+        row.getparent().remove(row)
+        return {"before": before, "warnings": []}
+
+
+class WholeDocument:
+    """The body together with the headers and footers, edited as one."""
+
+    def __init__(self, parts):
+        self.body = Editor(parts)
+        self.version = self.body.version
+        self.frames = []                    # (kind, part name, id prefix)
+        seen = set()
+        for _id, kind, name in rels_for(parts, self.body.doc):
+            kind = kind.rsplit("/", 1)[-1]
+            if kind in ("header", "footer") and name in parts and name not in seen:
+                seen.add(name)
+                self.frames.append((kind, name, "h%d-" % (len(self.frames) + 1)))
+        self.parts = dict(parts)
+
+    def view(self):
+        out = []
+        for kind, name, prefix in self.frames:
+            frame = Editor(self.parts, name, prefix)
+            if any(readable(read_items(p)).strip() for p in frame.body.iter(W_P)):
+                out.append("<%s>\n%s\n</%s>" % (kind, "\n".join(frame._lines(None, None, set())), kind))
+        text = self.body.view()
+        return text.replace("</main>", "\n".join(out) + "\n</main>") if out else text
+
+    def apply(self, edits):
+        edits, version = _read_edits(edits)
+        if version is not None and version != self.version:
+            raise EditError("these edits were made for another version of the document "
+                            "(%s, this one is %s)" % (version, self.version))
+        def frame_of(edit):
+            name = str(edit.get("id")) if isinstance(edit, dict) else ""
+            return next((p for _k, _n, p in self.frames if name.startswith(p)), "")
+        results = [None] * len(edits)
+        for prefix in [""] + [p for _k, _n, p in self.frames]:
+            mine = [n for n, edit in enumerate(edits) if frame_of(edit) == prefix]
+            if not mine:
+                continue
+            part = next((n for _k, n, p in self.frames if p == prefix), None)
+            editor = Editor(self.parts, part, prefix) if part else self.body
+            for n, result in zip(mine, editor.apply([edits[n] for n in mine])):
+                results[n] = {**result, "index": n}
+            self.parts = editor.save()
+        return results
+
+    def save(self):
+        return dict(self.parts)
 
 
 def _read_edits(edits):

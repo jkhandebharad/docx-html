@@ -91,6 +91,31 @@ python -m docx_html check path/to/folder
 Each file is run through both modes and listed as `ok` or `PROBLEM` with the
 reason; the command exits with 1 if any file has a problem.
 
+## Chat: compare both approaches with a real model
+
+```
+python -m docx_html serve        # then open http://127.0.0.1:8765/chat
+```
+
+Add the Word document to copy, plus other documents to read for content (Word,
+.txt, .md, .csv), and write what the new document should say. Each request goes
+to the Claude API twice, once as plain HTML and once as Edit by IDs, and each
+approach keeps its own versions. The panel on the right shows, side by side:
+
+* times, exact tokens as counted by the API, cost, model, effort and request id;
+* what was sent, the raw answer, every edit with its result, and the log;
+* the formatting check (`docx_html/audit.py`): every matched paragraph, text and
+  table is compared with the upload, with a list of what is different, what is
+  missing, and old names, dates, amounts and periods that are still somewhere;
+* the same check for each approach without any AI, which works without a key.
+
+It needs an API key, from `ANTHROPIC_API_KEY` or typed into the page (kept in
+memory only). **The documents of a chat are sent to the Claude API.** An answer
+that is cut off, declined or malformed never changes the document. Plain HTML
+cannot change headers and footers; Edit by IDs can.
+
+`python tests/mock_claude.py 8799` is a stand-in API to try the page without a key.
+
 ## Edit by IDs (for changing existing documents with an AI model)
 
 Plain mode rebuilds the whole body from HTML, so a model has to return the
