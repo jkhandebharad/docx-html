@@ -5,6 +5,7 @@
     Numbering(parts, name)           add list definitions to word/numbering.xml
 """
 import re
+from copy import deepcopy
 
 from lxml import etree
 
@@ -161,7 +162,7 @@ class Numbering:
         self.parts, self.name = parts, name
         self.root = etree.fromstring(parts[name], parser()) if name else None
         self.created = self.changed = False
-        self.ids, self.first, self.abstract = set(), {}, {}
+        self.ids, self.first, self.abstract, self.own = set(), {}, {}, {}
         if self.root is not None:
             formats = {}
             for abstract in self.root.iter(w("abstractNum")):
@@ -181,16 +182,27 @@ class Numbering:
         return str(max(used, default=0) + 1)
 
     def _abstract(self, kind):
-        if kind in self.abstract:
-            return self.abstract[kind]
+        """The definition for new lists. Word counts lists that share a definition
+        together, so new ones get a copy: they must not renumber existing lists."""
+        if kind in self.own:
+            return self.own[kind]
         if self.root is None:
             self.root = etree.Element(w("numbering"), nsmap={"w": W})
             self.created = True
         ident = self._next("abstractNum", "abstractNumId")
-        abstract = etree.Element(w("abstractNum"))
+        source = next((a for a in self.root.iter(w("abstractNum")) if kind in self.abstract
+                       and a.get(w("abstractNumId")) == self.abstract[kind]), None)
+        copied = source is not None and source.find(w("lvl")) is not None
+        abstract = deepcopy(source) if copied else etree.Element(w("abstractNum"))
+        abstract.tail = None
         abstract.set(w("abstractNumId"), ident)
-        _el(abstract, "multiLevelType", val="hybridMultilevel")
-        for level in range(9):
+        if copied:                          # what ties the original to styles and to Word's own ids
+            for tag in ("nsid", "tmpl", "name", "styleLink", "numStyleLink", "pStyle"):
+                for el in list(abstract.iter(w(tag))):
+                    el.getparent().remove(el)
+        else:
+            _el(abstract, "multiLevelType", val="hybridMultilevel")
+        for level in range(0 if copied else 9):
             if kind == "ul":
                 _level(abstract, level, "bullet", "\u2022o\u25aa"[level % 3])
             else:
@@ -201,7 +213,7 @@ class Numbering:
             first_num.addprevious(abstract)
         else:
             self.root.append(abstract)
-        self.abstract[kind] = ident
+        self.own[kind] = ident
         self.changed = True
         return ident
 
@@ -246,6 +258,39 @@ class Numbering:
             if int(other.get(w("ilvl")) or 0) < level:
                 after = other
         after.addnext(over)
+        self.changed = True
+
+    def ensure(self, ident, level, kind):
+        """Define this level of list `ident` if the template's list stops above it."""
+        num = next((n for n in self.root.iter(w("num")) if n.get(w("numId")) == ident), None)
+        if num is None:
+            return
+        ref = num.find(w("abstractNumId"))
+        base = next((a for a in self.root.iter(w("abstractNum")) if ref is not None
+                     and a.get(w("abstractNumId")) == ref.get(w("val"))), None)
+        overrides = num.findall(w("lvlOverride"))
+        levels = [] if base is None else base.findall(w("lvl"))
+        levels += [o.find(w("lvl")) for o in overrides if o.find(w("lvl")) is not None]
+        if base is None or base.find(w("numStyleLink")) is not None \
+                or any(lvl.get(w("ilvl")) == str(level) for lvl in levels):
+            return
+        over = next((o for o in overrides if o.get(w("ilvl")) == str(level)), None)
+        start = "1"
+        if over is None:
+            over = etree.Element(w("lvlOverride"))
+            over.set(w("ilvl"), str(level))
+            after = ref
+            for other in overrides:
+                if int(other.get(w("ilvl")) or 0) < level:
+                    after = other
+            after.addnext(over)
+        elif over.find(w("startOverride")) is not None:
+            start = over.find(w("startOverride")).get(w("val"))
+        if kind == "ul":
+            _level(over, level, "bullet", "\u2022o\u25aa"[level % 3])
+        else:
+            _level(over, level, ("decimal", "lowerLetter", "lowerRoman")[level % 3],
+                   "%%%d." % (level + 1), start)
         self.changed = True
 
     def save(self, doc_dir, rels, add_override):

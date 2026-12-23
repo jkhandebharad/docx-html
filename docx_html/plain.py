@@ -782,6 +782,15 @@ class _Builder:
                 if "small-caps" in low:
                     for_runs.append((custom("smallCaps"), "1"))
                 continue
+            if kind == "r" and name == "background-color" and _color(value):
+                shade = _color(value)       # a highlighter colour if there is one, else shading
+                pen = next((c for c, code in COLORS.items() if "#" + code == shade and
+                            CODECS["r"][OWNER["r"][name]].dec({name: c})), None)
+                if pen:
+                    own.append((name, pen))
+                else:
+                    own += [(custom("shd", "val"), "clear"), (custom("shd", "fill"), shade[1:])]
+                continue
             if kind == "p" and name in ("page-break-before", "break-before"):
                 if low in BREAKS:
                     own.append((custom("pageBreakBefore"), "1"))
@@ -984,22 +993,49 @@ class _Builder:
             current = number
         else:
             current = self.numbering.bullets()
+        self.numbering.ensure(current, level, tag)
         self.inherited.append(self.passed_on(style))
         for item in node:
             kind = local(item)
             if kind == "li":
-                own = [n for n in _nodes(item)
-                       if isinstance(n, str) or local(n) not in ("ul", "ol")]
-                if any(not isinstance(n, str) or n.strip() for n in own):
-                    self.paragraph(item, dst, "%s-%d" % (current, level), nodes=own)
-                for sub in item:
-                    if local(sub) in ("ul", "ol"):
-                        self.list(sub, dst, level + 1, number if tag == "ol" else None)
+                self.item(item, dst, "%s-%d" % (current, level), level,
+                          number if tag == "ol" else None)
             elif kind in ("ul", "ol"):
                 self.list(item, dst, level + 1, number if tag == "ol" else None)
             elif kind:
                 self.blocks(item, dst)
         self.inherited.pop()
+
+    def item(self, item, dst, key, level, number):
+        """One <li>: its first paragraph carries the number, the rest follows it."""
+        pending, first = [], True
+
+        def flush():
+            nonlocal first
+            if any(not isinstance(n, str) or n.strip() for n in pending):
+                self.paragraph(item, dst, key if first else None, nodes=list(pending))
+                first = False
+            pending.clear()
+
+        for node in _nodes(item):
+            tag = "" if isinstance(node, str) else local(node)
+            if tag not in BLOCK:
+                pending.append(node)
+                continue
+            flush()
+            if tag in ("ul", "ol"):
+                self.list(node, dst, level + 1, number)
+            elif tag == "p":
+                if first:
+                    node.tag = "li"
+                self.paragraph(node, dst, key if first else None)
+                first = False
+            else:
+                holder = etree.Element("div")
+                holder.append(deepcopy(node))
+                holder[0].tail = None
+                self.blocks(holder, dst)
+        flush()
 
     def table(self, node, dst):
         for child in node:

@@ -91,6 +91,50 @@ python -m docx_html check path/to/folder
 Each file is run through both modes and listed as `ok` or `PROBLEM` with the
 reason; the command exits with 1 if any file has a problem.
 
+## Edit by IDs (for changing existing documents with an AI model)
+
+Plain mode rebuilds the whole body from HTML, so a model has to return the
+whole document to change one word. This mode gives every paragraph and table an
+id, takes back only the changes, and applies them to the original XML. Blocks
+that are not named in an edit are not touched.
+
+```bash
+python -m docx_html outline contract.docx                       # sections and their ids
+python -m docx_html find contract.docx "30 days"                # blocks that contain a text
+python -m docx_html view contract.docx part.html --section b240 --instructions
+python -m docx_html edit contract.docx edits.json new.docx
+```
+
+`view` writes compact HTML with a short style guide; `--instructions` adds the
+prompt that tells a model how to answer. `edits.json` is that answer:
+
+```json
+[{"action": "replace", "id": "b252", "html": "<p>Payment is due in <b>45 days</b>.</p>"},
+ {"action": "insert_after", "id": "b252", "html": "<p>Interest accrues at 2%.</p>"},
+ {"action": "delete", "id": "b260"}]
+```
+
+- **Every edit is checked** (id and style exist, footnotes and pictures are still
+  there ...). If one is rejected, `edit` writes nothing unless `--partial` is given.
+- **Formatting is kept:** a replaced paragraph keeps its own settings; a new one
+  copies the paragraph it is placed next to, or the one named by `"like"`.
+- **Tracked changes:** `<del>30</del><ins>45</ins>` becomes a real tracked change. The
+  paragraph is then locked until someone accepts or rejects it in Word.
+- **Lists:** a new list touching a list of the same kind goes on with its numbers;
+  any other `<ol>` starts again at 1, or at its `start`, and honours `type`.
+- **Locked:** paragraphs with tracked changes or inside a multi-paragraph field
+  such as a table of contents can be read but not edited.
+- **Not editable yet:** headers, footers, notes, text inside shapes, fields and
+  content controls, and adding or removing table rows. They are always kept.
+- Ids are given in document order each time a file is opened. Use edits with the
+  same file they were made for; the `doc` value in the view guards against mixing.
+
+The web page (`serve`) has the same under **Edit by IDs**: click a block to edit
+it by hand, or copy the prompt and paste the model's answer.
+
+From Python: `Editor(read_docx(path))` with `outline()`, `find()`, `view()`,
+`apply(edits)` and `save()`.
+
 ## How it stays lossless
 
 Every OOXML construct is written to HTML at one of three levels. All three are

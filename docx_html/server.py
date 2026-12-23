@@ -3,13 +3,14 @@
 Runs on this machine only (127.0.0.1); files are converted in memory and
 never stored or sent anywhere else.
 """
+import base64
 import io
 import json
 import os
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import (compare_packages, coverage_report, docx_to_html, docx_to_plain_html,
+from . import (INSTRUCTIONS, Editor, compare_packages, coverage_report, docx_to_html, docx_to_plain_html,
                html_to_docx, plain_html_to_docx, write_docx)
 from .package import load
 from .ui import PAGE
@@ -18,10 +19,11 @@ MAX_UPLOAD = 200 * 1024 * 1024
 
 def _load(data, name):
     suffix = os.path.splitext(name)[1] or ".docx"
-    with tempfile.NamedTemporaryFile(suffix=suffix) as f:
-        f.write(data)
-        f.flush()
-        return load(f.name)
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "upload" + suffix)
+        with open(path, "wb") as f:     # closed before load(): Windows cannot reopen an open temp file
+            f.write(data)
+        return load(path)
 
 
 def convert_to_html(data, name, plain=False):
@@ -46,6 +48,28 @@ def convert_to_docx(data, template=None, template_name="template.docx"):
     buffer = io.BytesIO()
     write_docx(parts, buffer)
     return buffer.getvalue(), warnings
+
+
+def view_by_ids(data, name, request):
+    """request: {"section": id or null, "find": text or null}"""
+    doc = Editor(_load(data, name))
+    return {"doc": doc.version, "blocks": len(doc.blocks), "outline": doc.outline(),
+            "found": doc.find(request["find"])[:200] if request.get("find") else [],
+            "html": doc.view(section=request.get("section") or None),
+            "instructions": INSTRUCTIONS}
+
+
+def edit_by_ids(data, name, request):
+    """request: {"edits": JSON text or list, "partial": bool}. The new document
+    is left out if an edit was rejected, unless partial is set."""
+    doc = Editor(_load(data, name))
+    results = doc.apply(request.get("edits"))
+    docx = None
+    if any(r["ok"] for r in results) and (request.get("partial") or all(r["ok"] for r in results)):
+        buffer = io.BytesIO()
+        write_docx(doc.save(), buffer)
+        docx = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return {"results": results, "docx": docx}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -88,6 +112,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, docx, "application/vnd.openxmlformats-officedocument"
                            ".wordprocessingml.document",
                            [("X-Warnings", quote(json.dumps(warnings[:50])))])
+            elif url.path in ("/api/ids/view", "/api/ids/edit"):
+                size = int.from_bytes(data[:8], "big")      # as above: length, request, document
+                work = view_by_ids if url.path.endswith("view") else edit_by_ids
+                body = json.dumps(work(data[8 + size:], name, json.loads(data[8:8 + size])))
+                self._send(200, body.encode("utf-8"), "application/json")
             else:
                 self._send(404, b"not found", "text/plain")
         except Exception as error:                      # report bad input to the page
