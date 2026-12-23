@@ -309,23 +309,38 @@ class Tabs:
 
 
 class Borders:
-    """w:tcBorders / w:tblBorders / w:pBdr -> border-top:0.5pt solid #000000 ..."""
+    """w:tcBorders / w:tblBorders / w:pBdr -> border-top:0.5pt solid #000000 ...
+
+    A paragraph border's distance from the text (w:space) is padding-top etc.
+    """
     SIDES = {"top": "border-top", "left": "border-left", "bottom": "border-bottom",
              "right": "border-right", "insideH": "--w-border-insideH",
-             "insideV": "--w-border-insideV"}
+             "insideV": "--w-border-insideV", "between": "--w-border-between",
+             "bar": "--w-border-bar"}
     LINES = {"single": "solid", "double": "double", "dashed": "dashed", "dotted": "dotted"}
     VALUE = re.compile(r"(\d+(?:\.\d+)?)pt (\w+)(?: #([0-9A-Fa-f]{6}))?")
+    NONE = {"val": "nil", "sz": "0", "space": "0", "color": "auto"}
+    PADDED = ("top", "left", "bottom", "right")
 
-    def __init__(self, local):
+    def __init__(self, local, padding=False):
         self.local = local
+        self.padding = padding
         self.props = set(self.SIDES.values())
+        if padding:
+            self.props |= {"padding-" + s for s in self.PADDED}
 
-    def _side(self, css):
+    def _side(self, css, pad=None):
+        if css.strip() == "none":
+            return dict(self.NONE)
         m = self.VALUE.fullmatch(css.strip())
         line = {v: k for k, v in self.LINES.items()}.get(m.group(2)) if m else None
         if line is None:
             return None
-        return {"val": line, "sz": str(round(float(m.group(1)) * 8)), "space": "0",
+        space = "0"
+        if pad is not None:
+            m2 = re.fullmatch(r"(\d+)pt", pad.strip())
+            space = m2.group(1) if m2 else "0"
+        return {"val": line, "sz": str(round(float(m.group(1)) * 8)), "space": space,
                 "color": m.group(3) or "auto"}
 
     def enc(self, el, parent_ns):
@@ -342,33 +357,85 @@ class Borders:
                 if attr_uri != W:
                     return None
                 attrs[attr] = value
+            if attrs == self.NONE:
+                decls.append((self.SIDES[local], "none"))
+                continue
             if (set(attrs) != {"val", "sz", "space", "color"} or attrs["val"] not in self.LINES
                     or not attrs["sz"].isdigit()):
                 return None
             css = "%.10gpt %s" % (int(attrs["sz"]) / 8, self.LINES[attrs["val"]])
             if HEX6.fullmatch(attrs["color"]):
                 css += " #" + attrs["color"]
-            if self._side(css) != attrs:
+            pad = None
+            if attrs["space"] != "0" and self.padding and local in self.PADDED:
+                pad = attrs["space"] + "pt"
+            if self._side(css, pad) != attrs:
                 return None
             decls.append((self.SIDES[local], css))
+            if pad:
+                decls.append(("padding-" + local, pad))
         return decls if len({d[0] for d in decls}) == len(decls) else None
 
     def dec(self, decls, pr):
         el = etree.SubElement(pr, "{%s}%s" % (W, self.local))
         names = {v: k for k, v in self.SIDES.items()}
+        pads = {prop[8:]: css for prop, css in decls if prop.startswith("padding-")}
         for prop, css in decls:
-            attrs = self._side(css)
+            if prop not in names:
+                continue
+            attrs = self._side(css, pads.get(names[prop]))
             if attrs is not None:
                 side = etree.SubElement(el, "{%s}%s" % (W, names[prop]))
                 for attr, value in attrs.items():
                     side.set("{%s}%s" % (W, attr), value)
+        if not len(el):
+            pr.remove(el)
+
+
+class Margins:
+    """w:tcMar -> padding-top ... on the cell; w:tblCellMar -> --w-cell-padding-top ...
+    on the table (the default for its cells)."""
+    SIDES = ("top", "left", "bottom", "right")
+
+    def __init__(self, local, prefix):
+        self.local, self.prefix = local, prefix
+        self.props = {prefix + s for s in self.SIDES}
+
+    def enc(self, el, parent_ns):
+        if el.attrib or el.nsmap != parent_ns or not len(el):
+            return None
+        decls = []
+        for side in el:
+            uri, local = split(side.tag)
+            if uri != W or local not in self.SIDES or len(side):
+                return None
+            if dict(side.attrib) != {"{%s}w" % W: side.get("{%s}w" % W), "{%s}type" % W: "dxa"}:
+                return None
+            value = side.get("{%s}w" % W) or ""
+            css = TW[0](value) if value.isdigit() else None
+            if css is None or TW[1](css) != value:
+                return None
+            decls.append((self.prefix + local, css))
+        return decls if len({d[0] for d in decls}) == len(decls) else None
+
+    def dec(self, decls, pr):
+        el = etree.SubElement(pr, "{%s}%s" % (W, self.local))
+        for prop, css in decls:
+            value = TW[1](css)
+            if value is not None and value.isdigit():
+                side = etree.SubElement(el, "{%s}%s" % (W, prop[len(self.prefix):]))
+                side.set("{%s}w" % W, value)
+                side.set("{%s}type" % W, "dxa")
+        if not len(el):
+            pr.remove(el)
 
 
 COMPLEX = {
     "r": {}, "tr": {}, "sect": {}, "style": {},
-    "p": {"tabs": Tabs(), "pBdr": Borders("pBdr")},
-    "tbl": {"tblBorders": Borders("tblBorders")},
-    "tc": {"tcBorders": Borders("tcBorders")},
+    "p": {"tabs": Tabs(), "pBdr": Borders("pBdr", padding=True)},
+    "tbl": {"tblBorders": Borders("tblBorders"),
+            "tblCellMar": Margins("tblCellMar", "--w-cell-padding-")},
+    "tc": {"tcBorders": Borders("tcBorders"), "tcMar": Margins("tcMar", "padding-")},
 }
 COMPLEX_OWNER = {kind: {prop: local for local, codec in codecs.items() for prop in codec.props}
                  for kind, codecs in COMPLEX.items()}

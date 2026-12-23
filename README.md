@@ -41,6 +41,19 @@ content with no plain form yet (footnote marks, shapes) is left out and
 listed. Classes and list ids refer to the template, so use a template that has
 them.
 
+Text boxes, shapes, floating pictures and equations have no plain HTML form,
+so plain mode numbers them in document order and the HTML only points at them:
+
+```html
+<div class="docx-textbox" data-object="1"><p>Index No. 123</p></div>
+<span class="docx-object" data-object="2"></span>
+```
+
+Going back, object 1 and 2 are copied from the template. The text inside a
+`docx-textbox` is editable and replaces the text of that box; a `docx-object`
+is placed as it is in the template. If the template has no object with that
+number, the text is kept as ordinary paragraphs and a warning says so.
+
 ## How it stays lossless
 
 Every OOXML construct is written to HTML at one of three levels. All three are

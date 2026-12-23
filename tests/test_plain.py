@@ -91,3 +91,86 @@ def test_web_api_needs_a_template_for_plain_html(rich_docx):
         convert_to_docx(result["html"].encode("utf-8"))
     docx, warnings = convert_to_docx(result["html"].encode("utf-8"), data, "rich.docx")
     assert docx[:2] == b"PK" and warnings == []
+
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+SHAPE = (
+    '<w:p><w:r><w:pict xmlns:v="urn:schemas-microsoft-com:vml">'
+    '<v:shape id="box1" type="#_x0000_t202" style="position:absolute;width:200pt;height:60pt">'
+    '<v:textbox><w:txbxContent><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Index No. 123</w:t></w:r></w:p>'
+    '<w:p><w:r><w:t>second line</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape>'
+    '</w:pict></w:r><w:r><w:t>anchor text</w:t></w:r></w:p>'
+    '<w:p><w:r><w:pict xmlns:v="urn:schemas-microsoft-com:vml">'
+    '<v:line id="rule1" from="0,0" to="200pt,0"/></w:pict></w:r></w:p>'
+    '<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/></w:pBdr></w:pPr>'
+    '<w:r><w:t>1.\tTabbed</w:t><w:noBreakHyphen/><w:t>word </w:t>'
+    '<w:sym w:font="Wingdings" w:char="F06E"/><w:t> end</w:t><w:cr/><w:t>next</w:t></w:r></w:p>'
+    '<w:p xmlns:odd="http://schemas.microsoft.com/office/word/2010/wordml" odd:paraId="0A0B0C0D">'
+    '<w:r><w:t>generated paragraph</w:t></w:r></w:p>'
+    '<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblBorders>'
+    '<w:top w:val="nil"/><w:insideH w:val="thick" w:sz="12" w:color="FF0000"/></w:tblBorders>'
+    '<w:tblCellMar><w:left w:w="100" w:type="dxa"/></w:tblCellMar></w:tblPr>'
+    '<w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/>'
+    '<w:tcBorders><w:start w:val="single" w:sz="4" w:space="0" w:color="000000"/></w:tcBorders>'
+    '<w:tcMar><w:top w:w="60" w:type="dxa"/><w:end w:w="160" w:type="dxa"/></w:tcMar></w:tcPr>'
+    '<w:p><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>')
+
+
+@pytest.fixture()
+def shapes_docx(rich_docx):
+    """The rich sample plus a text box, a line shape, element characters,
+    border and cell-margin forms, and a paragraph that redeclares a prefix."""
+    parts = dict(read_docx(rich_docx))
+    xml = parts["word/document.xml"].decode("utf-8")
+    at = xml.index(">", xml.index("<w:body")) + 1
+    parts["word/document.xml"] = (xml[:at] + SHAPE + xml[at:]).encode("utf-8")
+    return parts
+
+
+def test_text_boxes_and_shapes_point_at_the_template(shapes_docx):
+    html, notes = docx_to_plain_html(shapes_docx)
+    assert notes == []
+    body = html[html.index("<body>"):]
+    assert 'class="docx-textbox" data-object="1"' in body and "Index No. 123" in body
+    assert 'class="docx-object" data-object="2"' in body
+    assert "x-ml" not in html and "v:shape" not in html and "txbxContent" not in html
+    edited = html.replace("Index No. 123", "Index No. 999")
+    parts, warnings = plain_html_to_docx(edited, shapes_docx)
+    assert warnings == []
+    xml = parts["word/document.xml"].decode("utf-8")
+    assert "Index No. 999" in xml and "Index No. 123" not in xml
+    assert xml.count("<w:txbxContent>") == 1 and xml.count("<v:line") == 1
+    assert xml.index("<w:txbxContent>") < xml.index("anchor text") < xml.index("<v:line")
+    assert 'type="#_x0000_t202"' in xml and "second line" in xml
+    opened(parts)
+    again, _notes = docx_to_plain_html(parts)
+    assert re.sub(r"\n+", "\n", again) == re.sub(r"\n+", "\n", edited)
+
+
+def test_unknown_object_numbers_keep_the_text(shapes_docx, rich_docx):
+    html, _notes = docx_to_plain_html(shapes_docx)
+    parts, warnings = plain_html_to_docx(html, read_docx(rich_docx))    # template has no shapes
+    xml = parts["word/document.xml"].decode("utf-8")
+    assert "Index No. 123" in xml and "txbxContent" not in xml
+    assert any("text box" in w for w in warnings) and any("object" in w for w in warnings)
+
+
+def test_element_characters_borders_and_cell_padding(shapes_docx):
+    html, notes = docx_to_plain_html(shapes_docx)
+    assert notes == []
+    body = html[html.index("<body>"):]
+    assert '1.<span class="docx-tab">' in body and "Tabbed\u2011word" in body
+    assert "Wingdings" in body and "\uf06e" in body
+    assert "border-bottom:0.75pt solid" in body and "padding-bottom:1pt" in body
+    assert "border-top:none" in body and "--w-border-insideH:1.5pt solid #FF0000" in body
+    assert "--w-cell-padding-left:5pt" in body
+    assert "border-left:0.5pt solid #000000" in body
+    assert "padding-top:3pt" in body and "padding-right:8pt" in body
+    assert ">generated paragraph<" in body
+    parts, warnings = plain_html_to_docx(html, shapes_docx)
+    assert warnings == []
+    xml = parts["word/document.xml"].decode("utf-8")
+    assert '<w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/>' in xml
+    assert '<w:top w:val="nil"' in xml and "<w:tcMar>" in xml and "<w:tblCellMar>" in xml
+    assert '<w:rFonts w:ascii="Wingdings"' in xml
+    assert opened(parts).paragraphs[2].text.startswith("1.\tTabbed\u2011word")

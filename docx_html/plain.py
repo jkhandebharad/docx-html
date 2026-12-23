@@ -10,8 +10,14 @@ and only the body is rebuilt from the HTML.
 
 Unlike the lossless mode this is not an exact copy. Tracked changes are
 accepted, content controls and fields are flattened to their text, and
-anything with no plain form (footnote marks, shapes ...) is left out and
-reported.
+anything with no plain form (footnote marks ...) is left out and reported.
+
+Text boxes, shapes, floating pictures and equations cannot be described in
+plain HTML, so they are numbered in document order and the HTML only points at
+them: <div class="docx-textbox" data-object="2"> holds the editable text of a
+text box, <span class="docx-object" data-object="3"> stands for anything else.
+Going back, object 2 and 3 are copied from the template and the text of the
+box is replaced with what the HTML says.
 """
 import base64
 import json
@@ -30,6 +36,10 @@ from .to_html import docx_to_html
 from .xmljson import R, W, jdump, parser, scope_of, split, to_json, w
 
 W14 = "http://schemas.microsoft.com/office/word/2010/wordml"
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+MATH = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 RELS = "http://schemas.openxmlformats.org/package/2006/relationships"
 OFFICE_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
 W_P, W_R, W_PPR, W_RPR, W_VAL = w("p"), w("r"), w("pPr"), w("rPr"), w("val")
@@ -57,6 +67,17 @@ REMOVE = {"del", "moveFrom", "proofErr", "bookmarkStart", "bookmarkEnd",
 THEME_ATTRS = {"themeColor", "themeTint", "themeShade", "themeFill", "themeFillTint",
                "themeFillShade"}
 QUIET_JSON = {"--w-numPr", "--w-rPr", "--w-@"}
+W_T, W_TXBX = w("t"), w("txbxContent")
+MARKER, BOX = w("docxObject"), "docxTextbox"
+BORDER_BAGS = {"pBdr", "tblBorders", "tcBorders"}
+MARGIN_BAGS = {"tcMar", "tblCellMar"}
+LOGICAL = {"start": "left", "end": "right"}
+BORDER_LINES = {"single": "single", "double": "double", "dashed": "dashed", "dotted": "dotted",
+                "thick": "single", "dashSmallGap": "dashed", "dotDash": "dashed",
+                "dotDotDash": "dashed", "triple": "double", "wave": "single"}
+CHARS = {"noBreakHyphen": "\u2011", "softHyphen": "\u00ad"}
+OBJECT_TAGS = {w("pict"), w("object"), w("drawing"), "{%s}AlternateContent" % MC,
+               "{%s}oMath" % MATH, "{%s}oMathPara" % MATH}
 
 
 def _unwrap_xml(el, children):
@@ -68,8 +89,176 @@ def _unwrap_xml(el, children):
     parent.remove(el)
 
 
+def _sides(bag):
+    """w:start / w:end are the same sides as w:left / w:right here."""
+    for side in list(bag):
+        uri, name = split(side.tag)
+        if uri == W and name in LOGICAL and bag.find(w(LOGICAL[name])) is None:
+            side.tag = w(LOGICAL[name])
+
+
+def _plain_borders(bag, spaced):
+    _sides(bag)
+    for side in bag:
+        uri, name = split(side.tag)
+        if uri != W:
+            continue
+        line = side.get(W_VAL) or "none"
+        size, space, color = side.get(w("sz")) or "", side.get(w("space")) or "", side.get(w("color")) or ""
+        side.attrib.clear()
+        if line in ("nil", "none"):
+            new = {"val": "nil", "sz": "0", "space": "0", "color": "auto"}
+        else:
+            keep_space = spaced and name in ("top", "left", "bottom", "right") and space.isdigit()
+            new = {"val": BORDER_LINES.get(line, "double" if "hick" in line else "single"),
+                   "sz": size if size.isdigit() else "4",
+                   "space": space if keep_space else "0",
+                   "color": color.upper() if re.fullmatch(r"[0-9A-Fa-f]{6}", color) else "auto"}
+        for attr, value in new.items():
+            side.set(w(attr), value)
+
+
+def _run_with(run, children, font=None):
+    new = etree.Element(W_R)
+    rpr = deepcopy(run.find(W_RPR)) if run.find(W_RPR) is not None else None
+    if font:
+        if rpr is None:
+            rpr = etree.Element(W_RPR)
+        for old in rpr.findall(w("rFonts")):
+            rpr.remove(old)
+        fonts = etree.Element(w("rFonts"))
+        fonts.set(w("ascii"), font)
+        rpr.insert(1 if len(rpr) and rpr[0].tag == w("rStyle") else 0, fonts)
+    if rpr is not None:
+        rpr.tail = None
+        new.append(rpr)
+    new.extend(children)
+    return new
+
+
+def _plain_text(root):
+    """Special characters stored as elements become ordinary text."""
+    for el in list(root.iter(w("noBreakHyphen"), w("softHyphen"), w("cr"), w("sym"), W_T)):
+        run = el.getparent()
+        if run is None or run.tag != W_R:
+            continue
+        name = split(el.tag)[1]
+        if name == "t":
+            pieces = (el.text or "").split("\t")
+            for i, piece in enumerate(pieces[1:]):
+                tab = etree.Element(w("tab"))
+                rest = etree.Element(W_T)
+                rest.text = piece
+                at = run.index(el) + 1 + 2 * i
+                run.insert(at, tab)
+                run.insert(at + 1, rest)
+            if len(pieces) > 1:
+                el.text = pieces[0]
+                for t in list(run.iter(W_T)):
+                    if not t.text:
+                        run.remove(t)
+        elif name == "cr":
+            el.tag = w("br")
+        elif name in CHARS:
+            el.tag = W_T
+            el.attrib.clear()
+            el.text = CHARS[name]
+        else:
+            try:
+                char = chr(int(el.get(w("char")) or "", 16))
+            except ValueError:
+                run.remove(el)
+                continue
+            kids = [c for c in run if c.tag != W_RPR]
+            at = kids.index(el)
+            text = etree.Element(W_T)
+            text.text = char
+            new = [_run_with(run, kids[:at]), _run_with(run, [text], el.get(w("font"))),
+                   _run_with(run, kids[at + 1:])]
+            parent = run.getparent()
+            where = parent.index(run)
+            parent.remove(run)
+            for piece in reversed(new):
+                if any(c.tag != W_RPR for c in piece):
+                    parent.insert(where, piece)
+
+
+def _boxes(obj):
+    """The text boxes of an object, outermost only. A shape is often stored
+    twice (new form and fallback); each form is one group of boxes."""
+    def outer(el):
+        found = []
+        for box in el.iter(W_TXBX):
+            above = box.getparent()
+            while above is not None and above is not el and above.tag != W_TXBX:
+                above = above.getparent()
+            if above is el or above is None:
+                found.append(box)
+        return found
+
+    if obj.tag == "{%s}AlternateContent" % MC:
+        groups = [outer(branch) for branch in obj if isinstance(branch.tag, str)]
+        return [g for g in groups if g]
+    boxes = outer(obj)
+    return [boxes] if boxes else []
+
+
+def _inline_picture(drawing):
+    first = next((c for c in drawing if isinstance(c.tag, str)), None)
+    blip = next(drawing.iter("{%s}blip" % A_NS), None)
+    return (first is not None and first.tag == "{%s}inline" % WP_NS and blip is not None
+            and blip.get("{%s}embed" % R) and next(drawing.iter(W_TXBX), None) is None)
+
+
+def _take_objects(root):
+    """Replace text boxes, shapes, floating pictures and equations with numbered
+    markers; the text of a text box is lifted in front of its paragraph.
+    Returns the objects in document order."""
+    def is_object(el):
+        parent = el.getparent()
+        if not isinstance(el.tag, str) or el.tag not in OBJECT_TAGS or parent is None:
+            return False
+        if split(el.tag)[0] != MATH and parent.tag != W_R:
+            return False
+        return not (el.tag == w("drawing") and _inline_picture(el))
+
+    found = [el for el in root.iter(*OBJECT_TAGS)
+             if is_object(el) and not any(is_object(a) for a in el.iterancestors())]
+    objects = []
+    for n, el in enumerate(found, 1):
+        objects.append(deepcopy(el))
+        objects[-1].tail = None
+        parent = el.getparent()
+        groups = _boxes(el)
+        anchor = next((a for a in el.iterancestors() if a.tag == W_P), None)
+        if groups and anchor is not None and anchor.getparent() is not None:
+            for box in groups[0]:
+                holder = etree.Element(w("customXml"))
+                holder.set(w("element"), BOX)
+                holder.set(w("uri"), str(n))
+                holder.extend(deepcopy(c) for c in box)
+                anchor.addprevious(holder)
+            parent.remove(el)
+            continue
+        marker = etree.Element(MARKER)
+        marker.set(w("n"), str(n))
+        picture = (el.tag == w("drawing") and next(el.iter("{%s}blip" % A_NS), None) is not None
+                   and not groups)
+        text = "".join(t.text or "" for t in el.iter("{%s}t" % MATH))
+        if text:
+            marker.set(w("text"), text)
+        marker.tail = el.tail
+        if picture:                      # keep it so the HTML can show the picture
+            el.addprevious(marker)
+            marker.tail = None
+        else:
+            parent.replace(el, marker)
+    return objects
+
+
 def _simplify(root):
-    """Reduce document.xml to what plain HTML can carry."""
+    """Reduce document.xml to what plain HTML can carry. Returns the objects
+    (text boxes, shapes ...) that were replaced with numbered markers."""
     for el in list(root.iter()):
         parent = el.getparent()
         if parent is None or not isinstance(el.tag, str):
@@ -98,6 +287,15 @@ def _simplify(root):
                     del el.attrib[key]
             if not el.attrib:
                 parent.remove(el)
+        elif uri == W and name in BORDER_BAGS | MARGIN_BAGS:
+            if not len(el):
+                parent.remove(el)
+            elif name in BORDER_BAGS:
+                _plain_borders(el, name == "pBdr")
+            else:
+                _sides(el)
+    _plain_text(root)
+    objects = _take_objects(root)
     for r in list(root.iter(W_R)):
         if all(c.tag == W_RPR for c in r) and r.getparent() is not None:
             r.getparent().remove(r)
@@ -111,6 +309,16 @@ def _simplify(root):
         ppr.remove(mark)
         if len(mark) and next(p.iter(W_R), None) is None:
             etree.SubElement(p, W_R).append(mark)
+    # Prefixes declared again further down (some generators do this) would make
+    # the converter treat those elements as foreign.
+    top = {}
+    for el in root.iter():
+        if isinstance(el.tag, str):
+            for prefix, uri in el.nsmap.items():
+                top.setdefault(prefix, uri)
+    top = {p: u for p, u in top.items() if p and root.nsmap.get(p, u) == u}
+    etree.cleanup_namespaces(root, top_nsmap=top)
+    return objects
 
 
 def _push(parent, after, text):
@@ -154,6 +362,7 @@ def docx_to_plain_html(parts):
     _simplify(root)
     parts[doc] = _serialize(root)
     text, _stats = docx_to_html(parts)
+    text = text.replace("x-ml{display:none}\n", "")
     html = etree.fromstring(text.encode("utf-8"))
     targets = _targets(parts, doc)
     left_out = Counter()
@@ -168,10 +377,36 @@ def docx_to_plain_html(parts):
             _unwrap_html(el, keep_children=False)
 
     for el in list(html.iter()):
+        if el.getparent() is None:
+            continue
         kind = el.get("data-w")
         if el.tag == "x-ml":
-            left_out[json.loads(el.get("data-x"))[0]] += 1
+            data = json.loads(el.get("data-x"))
+            if data[0].endswith(":docxObject"):
+                number = next((v for k, v in data[1].items() if k.endswith(":n")), "")
+                label = next((v for k, v in data[1].items() if k.endswith(":text")), "")
+                after = el.getnext() if not el.tail else None
+                if after is not None and after.tag == "img":
+                    after.set("class", "docx-object")
+                    after.set("data-object", number)
+                    _unwrap_html(el, keep_children=False)
+                    continue
+                if after is not None and after.tag == "x-ml":
+                    _unwrap_html(after, keep_children=False)
+                el.tag = "span"
+                el.attrib.clear()
+                el.set("class", "docx-object")
+                el.set("data-object", number)
+                el.text = label
+                continue
+            left_out[data[0]] += 1
             _unwrap_html(el, keep_children=False)
+            continue
+        if kind == "customXml" and BOX in (el.get("data-a") or ""):
+            attrs = json.loads(el.get("data-a"))
+            el.attrib.clear()
+            el.set("class", "docx-textbox")
+            el.set("data-object", next((v for k, v in attrs.items() if k.endswith(":uri")), ""))
             continue
         if kind == "tab":
             el.attrib.clear()
@@ -198,7 +433,7 @@ def docx_to_plain_html(parts):
                 el.set("class", "page-break")
             continue
         for name in list(el.attrib):
-            if name.startswith("data-") and name != "data-list":
+            if name.startswith("data-") and name not in ("data-list", "data-object"):
                 del el.attrib[name]
         if el.get("style") is not None:
             section = "docx-section" in (el.get("class") or "").split()
@@ -298,6 +533,8 @@ def _color(value):
 
 
 def _border(value):
+    if value.strip().lower() in ("none", "0", "hidden"):
+        return "none"
     width = line = color = None
     for token in re.sub(r"\(\s*([^)]*?)\s*\)", lambda m: "(" + m.group(1).replace(" ", "") + ")",
                         value).split():
@@ -419,8 +656,11 @@ class _Rels:
 class _Builder:
     """Turns free-form HTML into the strict p / span / table shape to_docx decodes."""
 
-    def __init__(self, parts, doc, scope, warn):
+    def __init__(self, parts, doc, scope, warn, objects=()):
         self.parts, self.doc, self.warn = parts, doc, warn
+        self.ctx = Ctx(scope, warn)
+        self.objects = list(objects)
+        self.waiting = []          # text boxes to put in the next paragraph
         self.pw = self._prefix(scope, W, "w")
         self.pr = self._prefix(scope, R, "r")
         self.rels = _Rels(parts, doc)
@@ -482,9 +722,9 @@ class _Builder:
             name = name if name.startswith("--") else name.lower()
             value = re.sub(r"\s*!important\s*$", "", value)
             bits = value.split()
-            if name == "margin" and 1 <= len(bits) <= 4:
+            if name in ("margin", "padding") and 1 <= len(bits) <= 4:
                 picks = {1: (0, 0, 0, 0), 2: (0, 1, 0, 1), 3: (0, 1, 2, 1), 4: (0, 1, 2, 3)}
-                items += [("margin-" + s, bits[i]) for s, i in zip(SIDES, picks[len(bits)])]
+                items += [(name + "-" + s, bits[i]) for s, i in zip(SIDES, picks[len(bits)])]
             elif name == "border":
                 items += [("border-" + s, value) for s in ("top", "left", "bottom", "right")]
             else:
@@ -499,9 +739,9 @@ class _Builder:
                     self.note("ignored %s: raw document data is not read from plain HTML" % name)
                 continue
             if name in COMPLEX_OWNER[kind]:
-                border = _border(value)
-                if border:
-                    own.append((name, border))
+                fitted = _length(value) if name.startswith("padding-") else _border(value)
+                if fitted:
+                    own.append((name, fitted))
                 continue
             k = next((k for k in kinds if name in OWNER[k]), None)
             if k is None:
@@ -534,8 +774,9 @@ class _Builder:
 
         def flush():
             if any(not isinstance(n, str) or n.strip() for n in pending):
-                self.start_paragraph()
                 p = etree.SubElement(dst, "p")
+                self.place(p)
+                self.start_paragraph()
                 self.inline(pending, p, [], None, None)
                 self.end_paragraph()
             pending.clear()
@@ -548,7 +789,10 @@ class _Builder:
             if not tag or tag in SKIP:
                 continue
             flush()
-            if tag == "table":
+            if tag == "div" and "docx-textbox" in (node.get("class") or "").split():
+                self.textbox(node, dst)
+            elif tag == "table":
+                self.flush_objects(dst)
                 self.table(node, dst)
             elif tag in ("ul", "ol"):
                 for item in node:
@@ -587,9 +831,65 @@ class _Builder:
                 self.note("list \"%s\" is not in the template; made a plain paragraph" % key)
         if own:
             p.set("style", self._style(own))
+        self.place(p)
         self.start_paragraph()
         self.inline(_nodes(node), p, runs, None, None)
         self.end_paragraph()
+
+    # ---- objects kept from the template
+
+    def object(self, number):
+        if (number or "").isdigit() and 0 < int(number) <= len(self.objects):
+            return self.objects[int(number) - 1]
+        self.note("object \"%s\" is not in the template" % (number or ""))
+        return None
+
+    def textbox(self, node, dst):
+        number = node.get("data-object")
+        if self.object(number) is None or not _boxes(self.object(number)):
+            self.note("a text box could not be matched to the template; "
+                      "its text was placed as ordinary paragraphs")
+            self.blocks(node, dst)
+        elif self.waiting and self.waiting[-1][0] == number:
+            self.waiting[-1][1].append(node)
+        else:
+            self.waiting.append((number, [node]))
+
+    def place(self, p):
+        """Put the waiting text boxes at the start of paragraph p."""
+        waiting, self.waiting = self.waiting, []
+        for number, nodes in waiting:
+            obj = deepcopy(self.objects[int(number) - 1])
+            for group in _boxes(obj):
+                for box, node in zip(group, nodes):
+                    shaped = etree.Element("div")
+                    self.blocks(node, shaped)
+                    self.flush_objects(shaped)
+                    for child in list(box):
+                        box.remove(child)
+                    dec_blocks(shaped, box, self.ctx)
+                    if not len(box):
+                        etree.SubElement(box, W_P)
+            holder = etree.SubElement(p, "span")
+            etree.SubElement(holder, "x-ml").set("data-x", jdump(to_json(obj)))
+        self.cur = None
+
+    def flush_objects(self, dst):
+        if self.waiting:
+            self.place(etree.SubElement(dst, "p"))
+
+    def placed(self, node, target, key, decls, style):
+        """<span class="docx-object" data-object="3">: object 3 of the template."""
+        obj = self.object(node.get("data-object"))
+        if obj is None:
+            return False
+        if split(obj.tag)[0] == MATH:
+            holder = target
+            self.cur = None
+        else:
+            holder = self.run(target, key, decls, style)
+        etree.SubElement(holder, "x-ml").set("data-x", jdump(to_json(deepcopy(obj))))
+        return True
 
     def table(self, node, dst):
         table = etree.SubElement(dst, "table")
@@ -626,6 +926,7 @@ class _Builder:
             if own:
                 td.set("style", self._style(own))
             self.blocks(cell, td)
+            self.flush_objects(td)
 
     # ---- inline content, flattened into runs
 
@@ -679,6 +980,9 @@ class _Builder:
                     br.set("data-a", jdump({self.pw + ":type": "page"}))
             elif tag == "span" and ("docx-tab" in classes or node.get("data-w") == "tab"):
                 etree.SubElement(self.run(target, key, decls, style), "span").set("data-w", "tab")
+            elif "docx-object" in classes and node.get("data-object") is not None:
+                if not self.placed(node, target, key, decls, style) and tag == "img":
+                    self.image(node, self.run(target, key, decls, style))
             elif tag == "img":
                 self.image(node, self.run(target, key, decls, style))
             elif tag == "a" and node.get("href") and local(target) == "p":
@@ -692,16 +996,17 @@ class _Builder:
                     wrapper.set("data-a", jdump({self.pr + ":id": rid}))
                 link = style or ("Hyperlink" if self.styles and "Hyperlink" in self.styles else None)
                 self.cur = None
-                self.inline(_nodes(node), wrapper, decls, link, id(node))
+                self.inline(_nodes(node), wrapper, decls, link, object())
                 self.cur = None
             else:
                 own, _runs = self.decls(node.get("style"), "r")
                 named = next((c for c in classes if c != "docx-tab"), None)
                 named = named if named and self.known(named) else style
                 merged = decls + IMPLIED.get(tag, []) + own
+                inner = object()         # runs never merge across elements
                 if not (node.text or len(node)) and merged:
-                    self.run(target, id(node), merged, named)   # formatting of an empty line
-                self.inline(_nodes(node), target, merged, named, id(node))
+                    self.run(target, inner, merged, named)      # formatting of an empty line
+                self.inline(_nodes(node), target, merged, named, inner)
 
     def image(self, node, run):
         m = re.fullmatch(r"data:(image/[\w.+-]+);base64,(.*)", node.get("src") or "", re.S)
@@ -765,7 +1070,7 @@ def _finish(body):
     for p in list(body.iter(W_P)):
         first = next(p.iter(W_R), None)
         rpr = first.find(W_RPR) if first is not None else None
-        if rpr is not None:
+        if rpr is not None and p.find("%s/%s" % (W_PPR, W_RPR)) is None:
             ppr = p.find(W_PPR)
             if ppr is None:
                 ppr = etree.Element(W_PPR)
@@ -822,7 +1127,7 @@ def plain_html_to_docx(html, template_parts):
         raise ValueError("the template has no document body")
     warn = []
     scope = scope_of(root)
-    builder = _Builder(parts, doc, scope, warn)
+    builder = _Builder(parts, doc, scope, warn, _simplify(deepcopy(root)))
 
     page = parse_html(html)
     start = next((el for el in page.iter() if local(el) == "body"), page)
@@ -841,6 +1146,7 @@ def plain_html_to_docx(html, template_parts):
     for i, section in enumerate(sections):
         shaped = etree.Element("div")
         builder.blocks(section, shaped)
+        builder.flush_objects(shaped)
         dec_blocks(shaped, body, ctx)
         setup = (inner[min(i, len(inner) - 1)] if inner else final) if i < len(sections) - 1 else None
         if setup is not None:

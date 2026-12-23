@@ -20,7 +20,9 @@ body{background:#e8e8e8;margin:0;padding:24px 0}
 .docx-section{background:#fff;margin:0 auto 24px;box-sizing:border-box;box-shadow:0 1px 4px rgba(0,0,0,.3)}
 p{margin:0;white-space:pre-wrap;min-height:1em}
 table{border-collapse:collapse}
-td{vertical-align:top;border-top:var(--w-border-insideH,none);border-left:var(--w-border-insideV,none)}
+td{vertical-align:top;border-top:var(--w-border-insideH,none);border-left:var(--w-border-insideV,none);padding:var(--w-cell-padding-top,0) var(--w-cell-padding-right,5.4pt) var(--w-cell-padding-bottom,0) var(--w-cell-padding-left,5.4pt)}
+.docx-textbox{border:1px dashed #999;margin:4pt 0;padding:4pt}
+.docx-object{outline:1px dashed #999}
 img{vertical-align:bottom}
 ins{text-decoration:underline;color:#1a7f37}
 del{color:#b42318}
