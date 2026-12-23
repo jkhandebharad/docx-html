@@ -126,7 +126,7 @@ case("checkbox characters", '<p>\u2610 No \u2611 Yes</p>', has("\u2611"))
 case("form inputs (checkbox/text)", '<p><input type="checkbox" checked> Agree <input type="text" value="Name"></p>', rx("Name|\u2611|\u2612"))
 case("header/footer written in HTML", '<header><p>CONFIDENTIAL</p></header><p>Body</p><footer><p>Page 1</p></footer>', has("CONFIDENTIAL"))
 case("landscape section for wide table", '<div style="width:11in;min-height:8.5in"><p>wide</p></div>', has('w:orient="landscape"'))
-case("two-column layout via flex", '<div style="display:flex"><div>Left</div><div>Right</div></div>', rx(r"<w:tbl>|<w:cols"))
+case("two-column layout via flex", '<div style="display:flex"><div>Left</div><div>Right</div></div>', has("<w:tbl>"))
 case("float right date", '<p style="float:right">May 1</p>', has('w:val="right"'))
 
 
@@ -139,6 +139,7 @@ GAPS = {
     "page number 'Page X of Y'": 'warned',
     'header/footer written in HTML': 'warned',
     'float right date': 'warned',
+    'two-column layout via flex': 'warned',
 }
 
 
