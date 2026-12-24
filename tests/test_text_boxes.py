@@ -150,5 +150,5 @@ def test_every_block_can_be_written_back_without_loss(parts):
 
 def test_the_models_are_told_what_cannot_be_made(parts):
     for prompt in (IDS, PLAIN, REPLACE):
-        assert all(word in prompt for word in ("footnotes", "table of contents", "page numbers", "landscape"))
+        assert all(word in prompt for word in ("footnote", "table of contents", "page numbers", "landscape"))
     assert "data-box" in IDS and "data-box" in Ids(parts).shown

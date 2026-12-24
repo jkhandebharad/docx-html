@@ -32,7 +32,7 @@ from .css import HEX6, HIGHLIGHT, Stats, _font_to, encode_bag, parse_style, sort
 from .loose import OL_TYPES
 from .numbering import Numbering, _val
 from .package import find_rel, main_part, rels_for
-from .plain import (BLOCK, MATH, OBJECT_TAGS, RPR_ORDER, _Builder, _finish, _serialize, _sort,
+from .plain import (BLOCK, MATH, OBJECT_TAGS, RPR_ORDER, _Builder, _finish, _Rels, _serialize, _sort,
                     _targets, dress_table)
 from .styles_css import styles_css, theme_css
 from .to_docx import Ctx, add_t, dec_blocks, local
@@ -56,7 +56,12 @@ LABELS = {w("footnoteReference"): "footnote", w("endnoteReference"): "endnote",
           w("drawing"): "picture", w("sdt"): "content control", w("fldSimple"): "field",
           w("sym"): "symbol", w("noBreakHyphen"): "non-breaking hyphen",
           w("softHyphen"): "soft hyphen", W_LINK: "link",
-          w("ins"): "inserted", w("del"): "deleted"}
+          w("ins"): "inserted", w("del"): "deleted",
+          w("footnoteRef"): "note number", w("endnoteRef"): "note number"}
+NOTES = {w("footnote"): w("footnoteReference"), w("endnote"): w("endnoteReference")}
+W_NOTE, W_MARK, NEW_NOTE = w("footnote"), w("footnoteReference"), "new-note-"
+SEPARATORS = "".join('<w:footnote w:type="%s" w:id="%d"><w:p><w:r><w:%s/></w:r></w:p></w:footnote>' % (kind, n, kind)
+                     for n, kind in ((-1, "separator"), (0, "continuationSeparator")))
 HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 OUR_CLASSES = {"docx-tab", "page-break"}
 OBJECT_CHAR = "\ufffc"            # stands for a kept item in the text of a paragraph
@@ -65,7 +70,7 @@ ROW_ACTIONS = ("insert_row_after", "insert_row_before", "delete_row")
 REPLACE_ALL = "replace_all"
 
 LIMITS = """\
-- These cannot be made here: footnotes, a table of contents, page numbers, landscape
+- These cannot be made here: footnotes, endnotes, a table of contents, page numbers, landscape
   pages, margins or other page setup, text columns, new text boxes or shapes, and
   pictures from a web address. Never imitate them with ordinary text. Leave them out,
   do the rest of the request, and tell the user what has to be added in Word.
@@ -112,7 +117,13 @@ Answer with JSON only, listing just the blocks that must change:
 - Only if the user wants to see the change as a tracked change (redline), mark
   it: <p>within <del>30</del><ins>45</ins> days</p>. Otherwise write just the
   new text.
-""" + LIMITS
+- A <div data-note="footnote 2"> holds the text of the footnote whose number is the
+  <img alt="footnote 2">. Change its paragraphs by their own ids, like any other.
+- To add a footnote write <footnote>its text</footnote> in the paragraph, right where
+  the number belongs: <p>Notice was served.<footnote>See <i>Doe v. Roe</i>.</footnote></p>
+  Word numbers it; never type the number. It works in the body and its tables only.
+  A footnote cannot be removed without deleting its whole paragraph.
+""" + LIMITS.replace("footnotes, endnotes", "new endnotes")
 
 
 class EditError(ValueError):
@@ -364,7 +375,7 @@ def _swap(items, spots):
     def add(piece, item):
         if item.kind != "text":
             out.append(item)
-        elif piece and out and out[-1][1] is item:
+        elif piece and out and isinstance(out[-1], tuple) and out[-1][1] is item:
             out[-1] = (out[-1][0] + piece, item)
         elif piece:
             out.append((piece, item))
@@ -567,6 +578,8 @@ def _overlay(base, new):
     return out
 
 
+# A paragraph cannot hold another one: <footnote><p>text</p></footnote> is just its text.
+NOTE_P = re.compile(r"(<footnote\b[^>]*>)\s*<p\b[^>]*>((?:(?!</?p\b|</footnote).)*)</p>\s*(</footnote>)", re.S | re.I)
 WORDS = re.compile(r"\d+|[^\W\d]+|\s+|.", re.S)
 
 
@@ -746,6 +759,7 @@ class Editor:
         found = etree.fromstring(self.parts[name], parser()).iter(w("style")) if name else ()
         self.styles = {s.get(w("styleId")): s for s in found if s.get(w("styleId"))}
         self.numbering = Numbering(self.parts, main, self.styles)
+        self.note_names = {}                # {(tag, id) of a note's mark: "footnote 2"}
         self.short = None                   # {css: short class name}, see _short_names
         self.blocks, self.ids, self.locked = {}, {}, {}
         self.next = 1
@@ -764,7 +778,7 @@ class Editor:
         for el in holder:
             if el.tag in (W_P, W_TBL):
                 yield el
-            elif el.tag in WRAPPERS:
+            elif el.tag in WRAPPERS or el.tag in NOTES and el.get(w("type")) in (None, "normal"):
                 yield from self._children(el)
 
     def _rows(self, table):
@@ -955,6 +969,7 @@ class Editor:
 
     def _lines(self, first, last, used):
         labels = self.numbering.labels(self.body)
+        self._name_notes()
         return [self._block_html(el, labels, used) for el in self._between(first, last)]
 
     def _block_html(self, el, labels, used):
@@ -1018,6 +1033,16 @@ class Editor:
             self.short = {css: "%s%d" % (prefix, n) for n, css in enumerate(often, 1)}
         return self.short
 
+    def _name_notes(self):
+        """Number the footnotes and endnotes in the order their marks stand in the text."""
+        self.note_names, count = {}, {}
+        for mark in self.body.iter(*NOTES.values()):
+            key = (mark.tag, mark.get(w("id")))
+            if key not in self.note_names:
+                count[mark.tag] = count.get(mark.tag, 0) + 1
+                self.note_names[key] = "%s %d" % (LABELS[mark.tag], count[mark.tag])
+        return self.note_names
+
     def _href(self, link):
         if link.get(RID):
             return self.targets().get(link.get(RID), "")
@@ -1040,7 +1065,11 @@ class Editor:
             k += 1
             if item.kind == "keep":
                 kept += 1
-                out.append('<img id="%s.k%d" alt="%s">' % (name, kept, escape(item.label)))
+                label = item.label
+                if label in ("footnote", "endnote"):
+                    mark = next(m for node in item.nodes for m in node.iter(*NOTES.values()))
+                    label = self.note_names.get((mark.tag, mark.get(w("id"))), label)
+                out.append('<img id="%s.k%d" alt="%s">' % (name, kept, escape(label)))
                 continue
             seen, text = look(item.rpr), item.text
             while (k < len(items) and items[k].kind == "text" and items[k].link is link
@@ -1141,6 +1170,7 @@ class Editor:
         results, tails = [], {}
         for n, edit in enumerate(edits):
             result = {"index": n, "action": None, "id": None, "ok": False}
+            parts = self.parts
             results.append(done.get(n, result))
             if n in done:
                 continue
@@ -1156,6 +1186,10 @@ class Editor:
                     raise EditError("\"%s\" needs html" % action)
                 el = self._block(name)
                 copies = self._copies(el)
+                if (self.part or next(el.iterancestors(W_TXBX), None) is not None) \
+                        and "<footnote" in json.dumps([html, edit.get("cells")]).lower():
+                    raise EditError("a footnote can only be added in the body of the document, not in "
+                                    "a header, footer, note or text box")
                 if action == "replace":
                     result.update(self._replace(name, el, html))
                 elif action == "delete":
@@ -1173,6 +1207,7 @@ class Editor:
                 self.changed = True
             except (EditError, ValueError, etree.LxmlError) as error:
                 result["error"] = str(error)
+                self.parts = parts          # without a footnote the edit has made
         self._other_spellings(everywhere, done)
         return results
 
@@ -1271,6 +1306,7 @@ class Editor:
     def _fragment(self, html, own=None):
         """The HTML of an edit as an element holding its nodes, classes checked.
         own: the paragraph it is for, whose formatting need not be written again."""
+        html = NOTE_P.sub(r"\1\2\3", html)
         if html.strip():
             holder = lxml.html.fragment_fromstring(html, create_parent="div")
         else:
@@ -1295,7 +1331,7 @@ class Editor:
                 if name not in self.styles and name not in OUR_CLASSES:
                     raise EditError("the document has no style \"%s\"" % name)
         if self.part and next(holder.iter("ul", "ol"), None) is not None:
-            raise EditError("a header or footer cannot hold a list")
+            raise EditError("a header, footer or note cannot hold a list")
         for el in holder.iter(*HEADINGS):
             if not el.get("class"):
                 style = self._heading_style(int(el.tag[1]))
@@ -1313,7 +1349,8 @@ class Editor:
                                 "or another tracked change")
         used = [int(c.get(w("id"))) for c in self.root.iter(*TRACKED)
                 if (c.get(w("id")) or "").isdigit()]
-        builder = _FragmentBuilder(dict(self.parts), self.doc, scope, warn, keeps,
+        fresh = self._new_notes(holder)
+        builder = _FragmentBuilder(dict(self.parts), self.doc, scope, warn, {**keeps, **fresh},
                                    max(used, default=0))
         shaped = etree.Element("div")
         if single:
@@ -1323,7 +1360,144 @@ class Editor:
         made = etree.Element(w("body"), nsmap=self.root.nsmap)
         dec_blocks(shaped, made, Ctx(scope, warn))
         _finish(made)
+        for keep in list(made.iter(KEEP)):
+            if keep.get(w("id")) in fresh:
+                self._place_mark(keep, fresh[keep.get(w("id"))])
         return list(made), builder, warn
+
+    def _new_notes(self, holder):
+        """Write every <footnote> of the HTML into the notes of the document and put
+        a pointer in its place. Returns {id of the pointer: number of the note}."""
+        if next(holder.iter("endnote"), None) is not None:
+            raise EditError("endnotes cannot be added, only footnotes")
+        out = {}
+        for el in list(holder.iter("footnote")):
+            if any(local(a) in ("a", "del", "footnote") for a in el.iterancestors()):
+                raise EditError("a footnote cannot stand inside a link, a deletion or another footnote")
+            if any(local(c) in BLOCK or local(c) in ("img", "footnote") for c in el.iterdescendants()):
+                raise EditError("a footnote holds one paragraph of text, without pictures")
+            if not "".join(el.itertext()).strip():
+                raise EditError("a footnote needs a text")
+            html = escape(el.text or "", quote=False) + "".join(
+                etree.tostring(c, method="html", encoding="unicode") for c in el)
+            name = "%s%d" % (NEW_NOTE, len(out) + 1)
+            out[name] = self._add_note(html.strip())
+            pointer = etree.Element("img", id=name)
+            pointer.tail = el.tail
+            el.getparent().replace(el, pointer)
+        return out
+
+    def _notes_part(self):
+        """The part with the footnotes; made if the document has none yet."""
+        name = find_rel(self.parts, self.doc, "/footnotes")
+        if name:
+            return name
+        folder, n = posixpath.dirname(self.doc), ""
+        while posixpath.join(folder, "footnotes%s.xml" % n) in self.parts:
+            n = (n or 1) + 1
+        name = posixpath.join(folder, "footnotes%s.xml" % n)
+        parts = dict(self.parts)
+        parts[name] = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:footnotes xmlns:w="%s" xmlns:r="%s">'
+                       '%s</w:footnotes>' % (W, R, SEPARATORS)).encode()
+        rels = _Rels(parts, self.doc)
+        rels.add("footnotes", posixpath.basename(name))
+        rels.save(parts)
+        types = etree.fromstring(parts["[Content_Types].xml"], parser())
+        kind = etree.SubElement(types, "{%s}Override" % etree.QName(types).namespace)
+        kind.set("PartName", "/" + name)
+        kind.set("ContentType", "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml")
+        parts["[Content_Types].xml"] = _serialize(types)
+        self.parts = parts
+        return name
+
+    def _style_called(self, name):
+        return next((i for i in self.styles if self._style_name(i) == name), None)
+
+    def _add_note(self, html):
+        """A new footnote that looks like the ones the document has. Returns its number."""
+        part = self._notes_part()           # may add the part to self.parts
+        notes = Editor(self.parts, part, "f-")
+        used = [int(n.get(w("id"))) for n in notes.root.iter(W_NOTE) if re.fullmatch(r"-?\d+", n.get(w("id")) or "")]
+        number = str(max(used + [0]) + 1)
+        p, lead, gap, rpr = None, None, " ", None
+        for name, old in notes.blocks.items():
+            if old.tag != W_P or old in notes.locked or not old.getparent().tag == W_NOTE:
+                continue
+            items = [i for i in read_items(old) if i.kind != "mark"]
+            at = next((n for n, i in enumerate(items) if i.kind == "keep" and i.label == "note number"), None)
+            if at is None or any(i.kind == "keep" for i in items[:at]):
+                continue
+            lead, rest = items[:at + 1], items[at + 1:]
+            main = _main_run(rest)
+            gap = re.match(r"\s*", flat(rest)).group(0)
+            rpr = _base(rest, old.find(W_PPR)) if main else None
+            p = etree.Element(W_P, nsmap=notes.root.nsmap)
+            if old.find(W_PPR) is not None:
+                p.append(deepcopy(old.find(W_PPR)))
+            break
+        if p is None:
+            p = etree.Element(W_P, nsmap=notes.root.nsmap)
+            style = self._style_called("footnote text")
+            if style:
+                _set_style(p, style)
+            else:
+                gaps = etree.SubElement(etree.SubElement(p, W_PPR), w("spacing"))
+                for key, value in (("after", "0"), ("line", "240"), ("lineRule", "auto")):
+                    gaps.set(w(key), value)
+                rpr = etree.Element(W_RPR)
+                for tag in ("sz", "szCs"):
+                    etree.SubElement(rpr, w(tag)).set(W_VAL, "20")
+            run = etree.Element(W_R, nsmap=notes.root.nsmap)
+            run.append(self._mark_look())
+            etree.SubElement(run, w("footnoteRef"))
+            lead = [Item("keep", nodes=[run], label="note number")]
+        note = etree.SubElement(notes.root, W_NOTE)
+        note.set(w("id"), number)
+        note.append(p)
+        write_items(p, lead + [Item("text", gap + "x", rpr)])
+        name = notes._name()
+        notes._add(p, name)
+        before = "".join(escape(i.text) if i.kind == "text" else '<img id="%s.k1">' % name for i in lead)
+        notes._replace(name, p, "<p>%s%s%s</p>" % (before, gap, html))
+        notes.changed = True
+        self.parts = notes.save()
+        return number
+
+    def _mark_look(self):
+        """The formatting of a footnote's number: that of the first one, else raised."""
+        for mark in self.body.iter(W_MARK):
+            rpr = mark.getparent().find(W_RPR)
+            if rpr is not None and (rpr.find(w("rStyle")) is not None or rpr.find(w("vertAlign")) is not None):
+                rpr = deepcopy(rpr)
+                for child in list(rpr):
+                    if child.tag not in (w("rStyle"), w("vertAlign")):
+                        rpr.remove(child)
+                return rpr
+        rpr, style = etree.Element(W_RPR), self._style_called("footnote reference")
+        if style:
+            etree.SubElement(rpr, w("rStyle")).set(W_VAL, style)
+        else:
+            etree.SubElement(rpr, w("vertAlign")).set(W_VAL, "superscript")
+        return rpr
+
+    def _place_mark(self, keep, number):
+        """Put the number of a new footnote where the HTML had it, in a run of its own."""
+        run = keep.getparent()
+        rest = [c for c in run if c is not keep and c.tag != W_RPR]
+        after = [c for c in keep.itersiblings()]
+        mark = etree.Element(W_R, nsmap=run.nsmap)
+        mark.append(self._mark_look())
+        etree.SubElement(mark, W_MARK).set(w("id"), number)
+        run.addnext(mark)
+        run.remove(keep)
+        if after:
+            tail = etree.Element(W_R, nsmap=run.nsmap)
+            if run.find(W_RPR) is not None:
+                tail.append(deepcopy(run.find(W_RPR)))
+            tail.extend(after)
+            mark.addnext(tail)
+        if len(after) == len(rest):
+            run.getparent().remove(run)
 
     def _commit(self, builder):
         builder.save()
@@ -1554,7 +1728,9 @@ class Editor:
             raise EditError("%s cannot be deleted: it ends a section and holds its page setup" % name)
         parent = el.getparent()
         others = [c for c in parent if c is not el and (c.tag in (W_P, W_TBL) or c.tag in WRAPPERS)]
-        if self.part and not others:
+        if next(el.iter(w("footnoteRef"), w("endnoteRef")), None) is not None:
+            raise EditError("%s cannot be deleted: it holds the number of a note" % name)
+        if self.part and parent is self.body and not others:
             raise EditError("%s cannot be deleted: a header or footer needs a paragraph; "
                             "replace it with an empty <p></p> instead" % name)
         if parent is not self.body:
@@ -1670,25 +1846,40 @@ class Editor:
 
 
 class WholeDocument:
-    """The body together with the headers and footers, edited as one."""
+    """The body together with the headers, footers and notes, edited as one."""
 
     def __init__(self, parts):
         self.body = Editor(parts)
         self.version = self.body.version
-        self.frames = []                    # (kind, part name, id prefix)
-        seen = set()
-        for _id, kind, name in rels_for(parts, self.body.doc):
-            kind = kind.rsplit("/", 1)[-1]
-            if kind in ("header", "footer") and name in parts and name not in seen:
-                seen.add(name)
-                self.frames.append((kind, name, "h%d-" % (len(self.frames) + 1)))
         self.parts = dict(parts)
+        self.frames = self._find_frames()   # (kind, part name, id prefix)
+
+    def _find_frames(self):
+        out, seen, count = [], set(), 0
+        for _id, kind, name in rels_for(self.parts, self.body.doc):
+            kind = kind.rsplit("/", 1)[-1]
+            if name not in self.parts or name in seen:
+                continue
+            if kind in ("header", "footer"):
+                count += 1
+                out.append((kind, name, "h%d-" % count))
+            elif kind in ("footnotes", "endnotes"):
+                out.append((kind, name, "f-" if kind == "footnotes" else "e-"))
+            else:
+                continue
+            seen.add(name)
+        return out
 
     def view(self):
-        out = []
+        out, names = [], self.body._name_notes()
         for kind, name, prefix in self.frames:
             frame = Editor(self.parts, name, prefix)
-            if any(readable(read_items(p)).strip() for p in frame.body.iter(W_P)):
+            if kind in ("footnotes", "endnotes"):
+                notes = {(NOTES[n.tag], n.get(w("id"))): n for n in frame.root if n.tag in NOTES}
+                out += ['<div data-note="%s">\n%s\n</div>' % (label, "\n".join(
+                    frame._block_html(p, {}, set()) for p in frame._children(notes[key])))
+                    for key, label in names.items() if key in notes]
+            elif any(readable(read_items(p)).strip() for p in frame.body.iter(W_P)):
                 out.append("<%s>\n%s\n</%s>" % (kind, "\n".join(frame._lines(None, None, set())), kind))
         text = self.body.view()
         return text.replace("</main>", "\n".join(out) + "\n</main>") if out else text
@@ -1705,12 +1896,17 @@ class WholeDocument:
         def everywhere(edit):
             return isinstance(edit, dict) and edit.get("action") == REPLACE_ALL
         results = [None] * len(edits)
-        for prefix in [""] + [p for _k, _n, p in self.frames]:
+        # Notes come before the body, so that a text to replace everywhere is not
+        # looked for in the footnotes that the same answer adds.
+        order = sorted([p for _k, _n, p in self.frames] + [""], key=lambda p: (p not in ("f-", "e-"), p))
+        for prefix in order:
             mine = [n for n, edit in enumerate(edits) if frame_of(edit) == prefix or everywhere(edit)]
             if not mine:
                 continue
             part = next((n for _k, n, p in self.frames if p == prefix), None)
             editor = Editor(self.parts, part, prefix) if part else self.body
+            if not part:                    # what was changed outside the body since it was opened
+                self.body.parts = {**self.parts, self.body.doc: self.body.parts[self.body.doc]}
             for n, result in zip(mine, editor.apply([edits[n] for n in mine])):
                 before = results[n]
                 if before and "before" in result:       # the same text in another part
@@ -1723,6 +1919,7 @@ class WholeDocument:
                         result["error"] = _not_found(result)
                 results[n] = {**result, "index": n}
             self.parts = editor.save()
+        self.frames = self._find_frames()
         for result in results:                  # found here, but only kept places there
             if result.get("kept") and result["ok"]:
                 result["warnings"] = [m for m in result["warnings"] if not m.startswith("not changed in")]

@@ -144,6 +144,18 @@ def test_comment_marks_and_bookmarks_survive(tmp_path):
     assert "MARIA LOPEZ" in re.search(r"commentRangeStart.*commentRangeEnd", xml, re.S).group(0)
 
 
+def test_text_after_a_picture_or_field(tmp_path):
+    def change(d):
+        p = d.add_paragraph("Before ")
+        for kind in ("begin", "end"):
+            char = p.add_run()._r.makeelement(docx.oxml.ns.qn("w:fldChar"), {docx.oxml.ns.qn("w:fldCharType"): kind})
+            p.add_run()._r.append(char)
+        p.add_run(" and Zed Corp after")
+    editor = Editor(build(tmp_path, change))
+    [result] = editor.apply([everywhere("Zed Corp", "Acme")])
+    assert result["ok"] and editor.text("b%d" % (N + 3)) == "Before [field: ] and Acme after"
+
+
 # ---- short names
 
 def test_repeated_formatting_is_written_once(parts):

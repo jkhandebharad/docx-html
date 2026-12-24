@@ -168,8 +168,12 @@ prompt that tells a model how to answer. `edits.json` is that answer:
 - **Text boxes:** the paragraphs inside a text box have ids too (`b7.t1`), shown in a
   `<div data-box="b7.k1">` after the paragraph that holds the box. The second copy
   Word keeps for old versions is changed along with it.
-- **Not editable yet:** footnotes and endnotes, fields and inline content controls.
-  They are always kept. Headers and footers can be edited with `WholeDocument` and in
+- **Footnotes:** `<footnote>See Doe v. Roe.</footnote>` inside a paragraph becomes a real
+  footnote that looks like the ones the document has. The text of existing footnotes and
+  endnotes has ids too (`f-b1`, `e-b1`). New endnotes cannot be added, and a footnote is
+  only removed by deleting its paragraph.
+- **Not editable yet:** fields and inline content controls.
+  They are always kept. Headers, footers and existing notes can be edited with `WholeDocument` and in
   the chat, not with the commands above.
 - Ids are given in document order each time a file is opened. Use edits with the
   same file they were made for; the `doc` value in the view guards against mixing.
