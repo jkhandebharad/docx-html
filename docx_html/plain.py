@@ -490,6 +490,8 @@ COLORS = {"black": "000000", "white": "FFFFFF", "red": "FF0000", "green": "00800
           "darkorange": "FF8C00", "tomato": "FF6347", "khaki": "F0E68C", "beige": "F5F5DC"}
 INHERIT = {"text-align", "color", "font-family", "font-size", "font-weight", "font-style",
            "line-height", "text-transform", "font-variant", "text-decoration"}
+NEW_TABLE = "docxNewTable"      # marks a table until dress_table has given it a look
+SIDES_IN_ORDER = ("top", "left", "bottom", "right", "insideH", "insideV")
 HARMLESS = {"border-collapse", "border-spacing", "box-sizing", "white-space", "list-style",
             "list-style-type", "list-style-position", "cursor", "table-layout",
             "word-wrap", "overflow-wrap", "word-break", "orphans", "widows"}
@@ -1051,10 +1053,13 @@ class _Builder:
         if self.known(style):
             table.set("class", style)
         css = self.style_of(node)
+        plain = self._plain(node, css, style, table.get("class"))
         if (node.get("border") or "0").strip() not in ("0", ""):
             line = "0.5pt solid #000000"
             css = "border:%s;--w-border-insideH:%s;--w-border-insideV:%s;%s" % (line, line, line, css)
         own, _runs = self.decls(css, "tbl")
+        if plain:
+            own.append(("--%s-%s" % (self.pw, NEW_TABLE), "1"))     # see dress_table
         if own:
             table.set("style", self._style(own))
         spans = {}                 # grid column -> cells a rowspan still covers
@@ -1070,6 +1075,17 @@ class _Builder:
         self.inherited.append(self.passed_on(css))
         rows(node)
         self.inherited.pop()
+
+    def _plain(self, node, css, asked, used):
+        """Is this a table that says nothing about its lines? Tables that come from
+        Word say something (--w-...), and "border: none" is an answer too."""
+        def lines(style):
+            return any(n.lower().startswith("border") and n.lower() not in HARMLESS
+                       for n, _v in parse_style(style))
+        if used or node.get("border") is not None or lines(css) or "Borders" in css \
+                or ("--w-" in css and not asked):
+            return False
+        return not any(lines(self.style_of(cell)) for cell in node.iter("td", "th"))
 
     def row(self, node, table, spans, head=False):
         tr = etree.SubElement(table, "tr")
@@ -1337,6 +1353,120 @@ class _Builder:
         self.parts["[Content_Types].xml"] = _serialize(root)
 
 
+def _lined(table, styles):
+    """Does a reader see lines or shading that come from the table or its style?"""
+    def seen(root):
+        return any(side.get(W_VAL) not in (None, "nil", "none")
+                   for bag in root.iter(w("tblBorders"), w("tcBorders")) for side in bag) \
+            or any((s.get(w("fill")) or "auto").lower() not in ("auto", "ffffff") for s in root.iter(w("shd")))
+    pr = table.find(w("tblPr"))
+    if pr is None:
+        return False
+    if any(seen(bag) for bag in pr.findall(w("tblBorders"))):
+        return True
+    ref, done = pr.find(w("tblStyle")), set()
+    name = ref.get(W_VAL) if ref is not None else None
+    while name in styles and name not in done:
+        done.add(name)
+        if seen(styles[name]):
+            return True
+        based = styles[name].find(w("basedOn"))
+        name = based.get(W_VAL) if based is not None else None
+    return False
+
+
+def _row_texts(table):
+    return {"|".join("".join(t.text or "" for t in tc.iter(W_T)).strip() for tc in tr.findall(w("tc")))
+            for tr in table.findall(w("tr"))} - {""}
+
+
+def dress_table(table, models, styles):
+    """Give a new table without a look of its own the look of the first model that
+    has one, else the Table Grid style, else thin lines. models: tables of the
+    document, the nearest first. Returns False if the table is not a new one."""
+    pr = table.find(w("tblPr"))
+    mark = pr.find(w(NEW_TABLE)) if pr is not None else None
+    if mark is None:
+        return False
+    pr.remove(mark)
+    texts = _row_texts(table)
+    model = None
+    for old in models:
+        if _lined(old, styles):
+            model = model if model is not None else old
+        elif texts & _row_texts(old):
+            return False                    # an old table that never had lines
+    if model is not None:
+        for name in ("tblStyle", "tblBorders", "tblCellMar"):
+            part = model.find("%s/%s" % (w("tblPr"), w(name)))
+            if part is not None and pr.find(w(name)) is None:
+                pr.append(deepcopy(part))
+    elif "TableGrid" in styles:
+        etree.SubElement(pr, w("tblStyle")).set(W_VAL, "TableGrid")
+    else:
+        lines = etree.SubElement(pr, w("tblBorders"))
+        for side in SIDES_IN_ORDER:
+            line = etree.SubElement(lines, w(side))
+            for key, value in (("val", "single"), ("sz", "4"), ("space", "0"), ("color", "auto")):
+                line.set(w(key), value)
+    _sort(pr, TBLPR_ORDER)
+    return True
+
+
+def _dress_tables(body, template, styles):
+    old = list(template.iter(w("tbl")))
+    for table in list(body.iter(w("tbl"))):
+        near = [t for t in table.itersiblings(w("tbl"), preceding=True)] + old
+        if not dress_table(table, near, styles):
+            continue
+        before, after = table.getprevious(), table.getnext()     # Word joins tables that touch
+        if before is not None and before.tag == w("tbl"):
+            table.addprevious(etree.Element(W_P))
+        if after is not None and after.tag == w("tbl"):
+            table.addnext(etree.Element(W_P))
+
+
+def _gather(start, sections):
+    """Move what was written outside every <div class="docx-section"> to the end of
+    the section before it (or the start of the first), so that it is not lost."""
+    inside, holders = set(sections), set()
+    for section in sections:
+        holders.update(section.iterancestors())
+    early, seen = [], []
+
+    def take(node):
+        if seen:
+            seen[-1].append(node)
+        else:
+            early.append(node)
+
+    def loose(text):
+        if text and text.strip():
+            p = etree.Element("p")
+            p.text = text.strip()
+            take(p)
+
+    def walk(holder):
+        text, holder.text = holder.text, None
+        loose(text)
+        for child in list(holder):
+            tail, child.tail = child.tail, None
+            if child in inside:
+                seen.append(child)
+            elif child in holders:
+                walk(child)
+            elif isinstance(child.tag, str) and local(child) not in SKIP:
+                take(child)
+            loose(tail)
+    walk(start)
+    if early:
+        first = sections[0]
+        text, first.text = first.text, None
+        for n, node in enumerate(early):
+            first.insert(n, node)
+        early[-1].tail = text
+
+
 def _finish(body):
     """Fill in what Word expects but plain HTML does not spell out."""
     for rpr in list(body.iter(W_RPR)):
@@ -1427,12 +1557,15 @@ def plain_html_to_docx(html, template_parts):
     sections = [el for el in start.iter()
                 if local(el) == "div" and "docx-section" in (el.get("class") or "").split()]
     sectioned = bool(sections)
+    if sectioned:
+        _gather(start, sections)
     sections = sections or [start]
 
     setups = [deepcopy(s) for s in body.iter(w("sectPr"))]
     final, inner = (setups[-1], setups[:-1]) if setups else (None, [])
     if not sectioned and inner:         # free-form HTML: one section, set up like the first
         final, inner = inner[0], []
+    template = deepcopy(body)
     for child in list(body):
         body.remove(child)
     ctx = Ctx(scope, warn)
@@ -1449,6 +1582,9 @@ def plain_html_to_docx(html, template_parts):
                 ppr = etree.Element(W_PPR)
                 last.insert(0, ppr)
             ppr.append(deepcopy(setup))
+    name = find_rel(parts, doc, "/styles")
+    styles = etree.fromstring(parts[name]).iter(w("style")) if name else ()
+    _dress_tables(body, template, {s.get(w("styleId")): s for s in styles})
     _finish(body)
     if final is not None:
         body.append(final)

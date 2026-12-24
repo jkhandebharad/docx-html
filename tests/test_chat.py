@@ -1,6 +1,7 @@
 import http.client
 import io
 import json
+import re
 import threading
 
 import docx
@@ -9,7 +10,7 @@ import pytest
 import mock_claude
 from docx_html import WholeDocument, claude, docx_to_plain_html, plain_html_to_docx, read_docx, server
 from docx_html.audit import audit, baseline
-from docx_html.chat import Session, to_bytes
+from docx_html.chat import IDS, SCHEMA, Replace, Session, to_bytes
 
 
 @pytest.fixture(scope="module")
@@ -89,6 +90,73 @@ def test_plain_lane_rebuilds_from_the_template(contract, api):
     assert len(session.lanes["ids"]) == 1               # the other approach was not touched
 
 
+def test_a_new_paragraph_can_copy_another_one(contract, api, tmp_path):
+    """The answer format must allow everything the instructions offer."""
+    fields = SCHEMA["properties"]["edits"]["items"]["properties"]
+    assert set(re.findall(r'"(\w+)":', IDS)) <= set(fields) | set(SCHEMA["properties"])
+    looks = {}
+    d = docx.Document(io.BytesIO(to_bytes(contract)))
+    d.add_paragraph("An item", style="List Bullet")             # b5
+    d.save(tmp_path / "list.docx")
+    for like in (None, "b2"):
+        session = open_session(read_docx(str(tmp_path / "list.docx")))
+        api.reply = lambda body: json.dumps({"reply": "ok", "doc": re.search(r'data-doc="(\w+)"', body["messages"][0][
+            "content"]).group(1), "edits": [{"action": "insert_after", "id": "b5", "html": "<p>New text</p>",
+                                             "cells": None, "like": like}]})
+        result, _ = turn(session, "ids")
+        assert result["ok"] and result["rejected"] == 0, result
+        d = docx.Document(io.BytesIO(to_bytes(session.lanes["ids"][-1])))
+        looks[like] = next(p.style.name for p in d.paragraphs if p.text == "New text")
+    assert looks == {None: "List Bullet", "b2": "Normal"}
+
+
+def test_replace_lane_changes_pieces_and_corrects(contract, api):
+    session = open_session(contract)
+    result, events = turn(session, "replace")
+    assert result["ok"], result
+    parts = session.lanes["replace"][-1]
+    text, table, header = words(parts)
+    assert "Payment is due in 45 days of the invoice date." in text
+    assert "Either party may terminate with 45 days notice." in text        # "all" reached both places
+    assert table == [["Service", "Rate"], ["Design", "$120"], ["Support", "$90"]]
+    assert header == "Sample Services Agreement"
+    new = docx.Document(io.BytesIO(to_bytes(parts))).tables
+    assert len(new) == 2 and new[1].style.name == "Table Grid"
+    assert len(result["rounds"]) == 2 and result["rejected"] == 0            # $81 was rejected, then corrected
+    assert result["audit"]["score"] == 100
+    assert len(session.lanes["plain"]) == len(session.lanes["ids"]) == 1
+
+
+@pytest.mark.parametrize("edit, error", [
+    ({"find": "30 days", "replace": "45 days"}, "occurs 2 times"),
+    ({"find": "31 days", "replace": "45 days"}, "does not occur"),
+    ({"find": " ", "replace": "x"}, "is empty"),
+    ({"find": "$100", "replace": "$120</p>"}, "same tags"),
+    ({"find": "$100", "replace": "<b>$120"}, "same tags"),
+    ({"find": "$100", "replace": "a < b"}, "same tags"),
+    ({"find": "Heading1", "replace": "Heading2", "all": True}, "does not occur"),     # a class name is not text
+    ({"find": "docx-html{", "replace": ""}, "does not occur"),                         # style sheets are out of reach
+])
+def test_unclear_replacements_are_rejected(contract, edit, error):
+    work = Replace(contract)
+    parts, steps, rejected = work.apply([{"all": False, **edit}])
+    assert parts is contract and error in rejected[0]["error"] and not steps[0]["ok"]
+
+
+def test_replacements_apply_to_the_document_as_shown(contract):
+    work = Replace(contract)
+    edits = [{"find": "Design", "replace": "Support", "all": False}, {"find": "Support", "replace": "Design", "all": False},
+             {"find": ">Support<", "replace": ">X<", "all": False}]
+    parts, steps, rejected = work.apply(edits)
+    assert [row[0] for row in words(parts)[1]] == ["Service", "Support", "Design"]      # swapped, not merged
+    assert len(rejected) == 1 and "overlaps" in rejected[0]["error"]
+    parts, _steps, rejected = work.apply([{"find": ">Support<", "replace": ">Help<", "all": False}])
+    assert not rejected and words(parts)[1][2][0] == "Help"
+    paragraph = "<p" + work.shown.split("Either party")[0].rsplit("<p", 1)[1] + "Either party may terminate with 30 days notice.</span></p>"
+    parts, steps, rejected = work.apply([{"find": paragraph, "replace": "", "all": False}])
+    assert not rejected and not any("Either party" in t for t in words(parts)[0])
+
+
 def test_requests_have_the_agreed_form(contract, api):
     session = open_session(contract)
     session.add("details.txt", text="Client: Acme Ltd")
@@ -120,13 +188,13 @@ def test_a_question_changes_nothing(contract, api):
     session = open_session(contract)
     api.reply = lambda body: json.dumps({"reply": "30 days.", "doc": "x", "edits": []}) \
         if "format" in body["output_config"] else "<reply>30 days.</reply>"
-    for lane in ("plain", "ids"):
+    for lane in ("plain", "replace", "ids"):
         result, _ = turn(session, lane)
         assert result["ok"] and not result["changed"] and result["reply"] == "30 days."
         assert len(session.lanes[lane]) == 1
 
 
-@pytest.mark.parametrize("lane", ["plain", "ids"])
+@pytest.mark.parametrize("lane", ["plain", "replace", "ids"])
 @pytest.mark.parametrize("what", ["max_tokens", "refusal", "cut", "garbage", "401"])
 def test_a_bad_answer_never_changes_the_document(contract, api, lane, what):
     session = open_session(contract)
@@ -248,15 +316,15 @@ def test_chat_over_http(web, contract):
     name = json.loads(web("POST", "/api/chat/new", "{}")[1])["session"]
     state = json.loads(web("POST", "/api/chat/upload?name=c.docx&session=" + name, to_bytes(contract))[1])
     assert state["base"] == 0 and state["files"][0]["baseline"]["ids"]["score"] == 100
-    order = json.dumps({"message": "Change", "lanes": ["plain", "ids"], "model": "claude-opus-5-6", "effort": "low"})
+    order = json.dumps({"message": "Change", "lanes": ["plain", "replace", "ids"], "model": "claude-opus-5-6", "effort": "low"})
     status, body = web("POST", "/api/chat/send?session=" + name, order)
     assert status == 400 and b"API key" in body
     status, body = web("POST", "/api/chat/key", json.dumps({"key": "sk-test-secret"}))
     assert status == 200 and b"sk-test" not in body
     status, body = web("POST", "/api/chat/send?session=" + name, order)
     events = [json.loads(line) for line in body.splitlines()]
-    assert events[-1]["type"] == "done" and events[-1]["versions"] == {"plain": 1, "ids": 1}
-    assert {e["lane"] for e in events if e["type"] == "result" and e["ok"]} == {"plain", "ids"}
+    assert events[-1]["type"] == "done" and events[-1]["versions"] == {"plain": 1, "replace": 1, "ids": 1}
+    assert {e["lane"] for e in events if e["type"] == "result" and e["ok"]} == {"plain", "replace", "ids"}
     assert b"sk-test-secret" not in body
     status, file = web("GET", "/api/chat/file?lane=ids&version=1&session=" + name)
     assert status == 200 and docx.Document(io.BytesIO(file)).tables[0].cell(1, 1).text == "$120"

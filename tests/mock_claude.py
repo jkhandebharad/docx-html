@@ -18,6 +18,15 @@ USAGE = {"input_tokens": 1000, "cache_creation_input_tokens": 200, "cache_read_i
 def scripted(body):
     content = body["messages"][0]["content"]
     document = re.search(r"<document_to_change>\n(.*)\n</document_to_change>", content, re.S).group(1)
+    if '"all"' in json.dumps(body["output_config"].get("format", {})):
+        if "<rejected_edits>" in content:
+            return json.dumps({"reply": "Corrected.", "edits": [{"find": "$80", "replace": "$90", "all": False}]})
+        return json.dumps({"reply": "Changed the terms.", "edits": [
+            {"find": "30 days", "replace": "45 days", "all": True},
+            {"find": "$100", "replace": "$120", "all": False},
+            {"find": "</table>", "replace": "</table>\n<table><tr><td><p>1 March</p></td><td><p>$500</p></td></tr></table>",
+             "all": False},
+            {"find": "$81", "replace": "$90", "all": False}]})
     if "format" not in body["output_config"]:
         document = re.sub(r'<style class="docx-styles">.*?</style>', "", document, flags=re.S)
         document = document.replace("30 days", "45 days").replace("$100", "$120")

@@ -474,7 +474,7 @@ function fail(result, name, e){
         }
       }
       for (const r of got.results) kids.push(el('div', {className: 'change'},
-        el('b', {textContent: r.id || '?'}), ' ' + (r.action || '') + (r.ok ? '' : ': rejected'),
+        el('b', {textContent: r.id || (r.places ? r.places + ' place(s)' : '?')}), ' ' + (r.action || '') + (r.ok ? '' : ': rejected'),
         ...(r.error ? [el('div', {className: 'old', textContent: r.error})] : []),
         ...(r.before ? [el('div', {className: 'old', textContent: '\u2212 ' + r.before})] : []),
         ...(r.after ? [el('div', {className: 'new', textContent: '+ ' + r.after})] : []),

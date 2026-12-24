@@ -132,7 +132,8 @@ def by_ids(args):
     with open(args.edits, "rb") as f:
         results = doc.apply(f.read())
     for r in results:
-        print("%s  %s %s" % ("ok      " if r["ok"] else "REJECTED", r["action"], r["id"]))
+        print("%s  %s %s" % ("ok      " if r["ok"] else "REJECTED", r["action"],
+                             r["id"] or "in %d place(s)" % r.get("places", 0)))
         for key, mark in (("error", ""), ("before", "- "), ("after", "+ ")):
             if r.get(key):
                 print("    " + mark + r[key].replace("\n", "\n    " + mark))

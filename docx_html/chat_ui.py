@@ -44,10 +44,10 @@ input[type=password],select,textarea{width:100%;font:inherit;border:1px solid #9
 .tabs button{font:inherit;font-weight:600;border:0;border-bottom:3px solid transparent;background:none;color:var(--muted);padding:11px 10px 8px;cursor:pointer}
 .tabs button[aria-selected=true]{color:var(--brand);border-color:var(--brand)}
 .view{flex:1;overflow:auto;padding:14px 16px} .view h2{margin-top:4px}
-.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px} .cols>*{min-width:0} .cols.full{height:100%}
+.cols{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:14px} .cols>*{min-width:0} .cols.full{height:100%}
 .cols.full>div{display:flex;flex-direction:column} .cols iframe{flex:1;width:100%;min-height:300px;border:1px solid var(--line);background:#e8e8e8}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums} th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
-td.n,th.n{text-align:right;width:27%} tr.g th{background:var(--bg);font-size:12px;color:var(--muted);padding-top:9px} td.win{font-weight:700;color:var(--ok)}
+td.n,th.n{text-align:right;width:21%} tr.g th{background:var(--bg);font-size:12px;color:var(--muted);padding-top:9px} td.win{font-weight:700;color:var(--ok)}
 td small{display:block;color:var(--muted);font-weight:400}
 pre{font:var(--mono);background:#fafafb;border:1px solid var(--line);border-radius:8px;padding:10px;margin:6px 0 14px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:60vh;overflow:auto}
 .log{font:var(--mono);margin:0;padding:0;list-style:none} .log li{padding:2px 0;border-bottom:1px solid #f0f0f3;overflow-wrap:anywhere} .log time{color:var(--muted);margin-right:8px}
@@ -55,7 +55,7 @@ pre{font:var(--mono);background:#fafafb;border:1px solid var(--line);border-radi
 @media(max-width:1080px){main{display:block;height:auto}.talk{max-height:none}.panel{min-height:80vh}.side,.chat{border-right:0}}
 </style></head><body>
 <header class="top"><h1>Document chat</h1>
-  <p>Every request runs through both approaches, so you can compare them. The documents you add are sent to the Claude API.</p>
+  <p>Every request runs through every approach you choose, so you can compare them. The documents you add are sent to the Claude API.</p>
   <a class="btn two small" href="/">Converter</a></header>
 <main>
 <div class="side">
@@ -75,7 +75,7 @@ pre{font:var(--mono);background:#fafafb;border:1px solid var(--line);border-radi
     <label class="f" for="model">Model</label><select id="model"></select>
     <label class="f" for="effort">Effort</label><select id="effort"></select>
     <label class="f">Approaches</label><div id="lanes"></div>
-    <label class="check"><input type="checkbox" id="fix" checked><span>Edit by IDs: ask once more when an edit is rejected</span></label>
+    <label class="check"><input type="checkbox" id="fix" checked><span>When an edit is rejected, ask the AI once more</span></label>
   </section>
 </div>
 <div class="chat">
@@ -93,7 +93,7 @@ pre{font:var(--mono);background:#fafafb;border:1px solid var(--line);border-radi
 <script>
 const id = n => document.getElementById(n);
 function el(tag, props, ...kids){ const n = Object.assign(document.createElement(tag), props || {}); n.append(...kids.filter(k => k != null)); return n; }
-const LANES = {plain: 'Plain HTML', ids: 'Edit by IDs'}, KEYS = Object.keys(LANES);
+const LANES = {plain: 'Plain HTML', replace: 'Plain HTML + replace', ids: 'Edit by IDs'}, KEYS = Object.keys(LANES);
 const TABS = {compare: 'Comparison', format: 'Formatting', sent: 'Sent to the AI', answer: 'AI answer', log: 'Edits and log', doc: 'Document'};
 let session = null, info = {files: [], base: null, versions: {}}, turns = [], shown = null, tab = 'compare', busy = false, hasKey = false;
 
@@ -160,6 +160,7 @@ function drawTurn(turn){
       if (r.audit) bits.push(r.audit.score + '% of formatting kept');
       if (r.rejected) bits.push(r.rejected + ' edit(s) rejected');
       card.append(el('div', {className: 'nums', textContent: bits.join(' · ')}));
+      if (r.missing.length) card.append(el('p', {className: 'bad', textContent: 'Part of the AI answer did not reach the Word file: ' + r.missing.join('; ')}));
       if (r.audit && r.audit.leftovers.length) card.append(el('div', {className: 'nums warn', textContent: 'Replaced in one place but still found in another: ' + r.audit.leftovers.slice(0, 4).map(x => x.text).join('; ')}));
       if (r.changed && !turn.undone) card.append(el('a', {className: 'btn two small', textContent: 'Download Word file', onclick: e => e.stopPropagation(),
         href: '/api/chat/file?' + new URLSearchParams({session, lane: k, version: r.version})}));
@@ -219,10 +220,10 @@ const lanesOf = turn => KEYS.map(k => turn && turn.lanes[k] || null);
 function table(rows){
   const t = el('table', {}, el('tr', {}, el('th'), ...KEYS.map(k => el('th', {className: 'n', textContent: LANES[k]}))));
   for (const r of rows){
-    if (typeof r === 'string'){ t.append(el('tr', {className: 'g'}, el('th', {colSpan: 3, textContent: r}))); continue; }
+    if (typeof r === 'string'){ t.append(el('tr', {className: 'g'}, el('th', {colSpan: KEYS.length + 1, textContent: r}))); continue; }
     const [name, values, show = String, best, note] = r;
-    const both = values.every(v => typeof v === 'number') && values[0] !== values[1];
-    const win = both && best ? (best === 'low' ? Math.min(...values) : Math.max(...values)) : null;
+    const known = values.filter(v => typeof v === 'number');
+    const win = best && new Set(known).size > 1 ? (best === 'low' ? Math.min(...known) : Math.max(...known)) : null;
     t.append(el('tr', {}, el('td', {}, name, note ? el('small', {textContent: note}) : null),
       ...values.map(v => el('td', {className: 'n' + (win != null && v === win ? ' win' : ''), textContent: v == null ? '–' : show(v)}))));
   }
@@ -234,7 +235,7 @@ function compare(){
   if (shown){
     const r = lanesOf(shown).map(l => l && l.result), at = f => r.map(x => { try { return x ? f(x) ?? null : null; } catch { return null; } });
     const used = k => at(x => x.rounds.length ? x.usage[k] : null), first = f => at(x => x.rounds.length ? f(x.rounds[x.rounds.length - 1]) : null);
-    out.push(el('h2', {textContent: 'This request'}), el('p', {className: 'hint', textContent: 'Green marks the better value.'}), table([
+    out.push(el('h2', {textContent: 'This request'}), el('p', {className: 'hint', textContent: 'Green marks the best value.'}), table([
       'Time', ['Convert Word for the AI', at(x => x.times.convert), time, 'low'],
       ['First words of the answer', at(x => x.rounds[0].first_ms), time, 'low', 'includes the thinking before it'],
       ['AI answer in total', at(x => x.rounds.length ? x.rounds.reduce((a, y) => a + y.model_ms, 0) : null), time, 'low'],
@@ -248,6 +249,7 @@ function compare(){
       ['Formatting differences', at(x => x.audit && x.audit.lost_count), num, 'low'],
       ['Paragraphs changed / new / gone', at(x => x.audit && [x.audit.changed, x.audit.added, x.audit.removed].join(' / '))],
       ['Old details left over', at(x => x.audit && x.audit.leftovers.length), num, 'low', 'names, dates, amounts and periods'],
+      ['Text of the answer that is missing', at(x => x.ok && x.missing && (x.missing.length ? 'yes' : 'no'))],
       ['Edits rejected', at(x => x.ok && x.rejected), num], ['Warnings', at(x => x.steps.filter(s => !s.ok).length), num, 'low'],
       ['Word file size', at(x => x.size), n => num(n / 1024) + ' KB'],
       'Parameters', ['Model that answered', first(x => x.model)], ['Effort', at(x => x.effort)], ['Requests to the API', at(x => x.rounds.length), num],
@@ -260,7 +262,7 @@ function compare(){
     out.push(el('p', {}, el('button', {className: 'btn two small', textContent: 'Download these figures', onclick: figures})));
   }
   if (b) out.push(el('h2', {textContent: 'Without any AI', style: shown ? 'margin-top:18px' : ''}),
-    el('p', {className: 'hint', textContent: 'What each approach does to your document on its own: Plain HTML converts it and back, Edit by IDs replaces every paragraph with itself.'}),
+    el('p', {className: 'hint', textContent: 'What each approach does to your document on its own: Plain HTML converts it and back, with or without replace; Edit by IDs replaces every paragraph with itself.'}),
     table([['Formatting kept', KEYS.map(k => b[k].score), pct, 'high'], ['Formatting differences', KEYS.map(k => b[k].lost_count), num, 'low'],
       ['Things lost', KEYS.map(k => gone(b[k]).reduce((a, i) => a + i.before - i.after, 0)), num, 'low', 'comments, fields, pictures ...'],
       ['Convert Word for the AI', KEYS.map(k => b[k].convert_ms), time, 'low'], ['Build the Word file', KEYS.map(k => b[k].build_ms), time, 'low']]));
@@ -284,7 +286,7 @@ function audit(a, title){
   if (!things.length && !a.lost.length) box.append(el('p', {className: 'ok', textContent: 'Nothing was lost.'}));
   return box;
 }
-const two = (fill, full) => [el('div', {className: 'cols' + (full ? ' full' : '')}, ...KEYS.map(fill))];
+const two = (fill, full) => [el('div', {className: 'cols' + (full ? ' full' : '')}, ...(shown ? KEYS.filter(k => shown.lanes[k]) : KEYS).map(fill))];
 const none = k => el('div', {}, el('h2', {textContent: LANES[k]}), el('p', {className: 'hint', textContent: shown ? 'Not used for this request.' : 'Send a request first.'}));
 const views = {
   compare,

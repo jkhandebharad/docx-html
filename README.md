@@ -93,7 +93,7 @@ python -m docx_html check path/to/folder
 Each file is run through both modes and listed as `ok` or `PROBLEM` with the
 reason; the command exits with 1 if any file has a problem.
 
-## Chat: compare both approaches with a real model
+## Chat: compare the approaches with a real model
 
 ```
 python -m docx_html serve        # then open http://127.0.0.1:8765/chat
@@ -101,8 +101,15 @@ python -m docx_html serve        # then open http://127.0.0.1:8765/chat
 
 Add the Word document to copy, plus other documents to read for content (Word,
 .txt, .md, .csv), and write what the new document should say. Each request goes
-to the Claude API twice, once as plain HTML and once as Edit by IDs, and each
-approach keeps its own versions. The panel on the right shows, side by side:
+to the Claude API once for each approach you tick, and each approach keeps its
+own versions:
+
+* **Plain HTML**: the model returns the whole document again;
+* **Plain HTML + replace**: the model returns only pieces of the HTML to find and
+  what to put there, and the body is still rebuilt from the HTML;
+* **Edit by IDs**: the model returns edits to numbered blocks.
+
+The panel on the right shows, side by side:
 
 * times, exact tokens as counted by the API, cost, model, effort and request id;
 * what was sent, the raw answer, every edit with its result, and the log;
@@ -113,8 +120,8 @@ approach keeps its own versions. The panel on the right shows, side by side:
 
 It needs an API key, from `ANTHROPIC_API_KEY` or typed into the page (kept in
 memory only). **The documents of a chat are sent to the Claude API.** An answer
-that is cut off, declined or malformed never changes the document. Plain HTML
-cannot change headers and footers; Edit by IDs can.
+that is cut off, declined or malformed never changes the document. The two
+plain HTML approaches cannot change headers and footers; Edit by IDs can.
 
 `python tests/mock_claude.py 8799` is a stand-in API to try the page without a key.
 
@@ -138,21 +145,32 @@ prompt that tells a model how to answer. `edits.json` is that answer:
 ```json
 [{"action": "replace", "id": "b252", "html": "<p>Payment is due in <b>45 days</b>.</p>"},
  {"action": "insert_after", "id": "b252", "html": "<p>Interest accrues at 2%.</p>"},
- {"action": "delete", "id": "b260"}]
+ {"action": "delete", "id": "b260"},
+ {"action": "replace_all", "find": "Jane Roe", "with": "Mary Major"}]
 ```
 
 - **Every edit is checked** (id and style exist, footnotes and pictures are still
   there ...). If one is rejected, `edit` writes nothing unless `--partial` is given.
 - **Formatting is kept:** a replaced paragraph keeps its own settings; a new one
   copies the paragraph it is placed next to, or the one named by `"like"`.
+- **Replace everywhere:** `replace_all` changes a name, date or amount in every place
+  (in `WholeDocument` and the chat also in headers and footers), across Word's text
+  runs, and each place keeps its formatting. It matches whole words in the same case,
+  runs before the other edits, and reports places it could not change.
+- **Short formatting names:** formatting that many paragraphs repeat is written once in
+  the style guide as `.f1{...}` and used as `class="f1"`. It never reaches the Word file.
 - **Tracked changes:** `<del>30</del><ins>45</ins>` becomes a real tracked change. The
   paragraph is then locked until someone accepts or rejects it in Word.
 - **Lists:** a new list touching a list of the same kind goes on with its numbers;
   any other `<ol>` starts again at 1, or at its `start`, and honours `type`.
 - **Locked:** paragraphs with tracked changes or inside a multi-paragraph field
   such as a table of contents can be read but not edited.
-- **Not editable yet:** headers, footers, notes, text inside shapes, fields and
-  content controls, and adding or removing table rows. They are always kept.
+- **Text boxes:** the paragraphs inside a text box have ids too (`b7.t1`), shown in a
+  `<div data-box="b7.k1">` after the paragraph that holds the box. The second copy
+  Word keeps for old versions is changed along with it.
+- **Not editable yet:** footnotes and endnotes, fields and inline content controls.
+  They are always kept. Headers and footers can be edited with `WholeDocument` and in
+  the chat, not with the commands above.
 - Ids are given in document order each time a file is opened. Use edits with the
   same file they were made for; the `doc` value in the view guards against mixing.
 

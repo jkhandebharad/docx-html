@@ -23,7 +23,7 @@ import posixpath
 import re
 from copy import deepcopy
 from difflib import SequenceMatcher
-from html import escape
+from html import escape, unescape
 
 import lxml.html
 from lxml import etree
@@ -33,15 +33,18 @@ from .loose import OL_TYPES
 from .numbering import Numbering, _val
 from .package import find_rel, main_part, rels_for
 from .plain import (BLOCK, MATH, OBJECT_TAGS, RPR_ORDER, _Builder, _finish, _serialize, _sort,
-                    _targets)
+                    _targets, dress_table)
 from .styles_css import styles_css, theme_css
 from .to_docx import Ctx, add_t, dec_blocks, local
+from .plain import MC
 from .xmljson import R, W, jdump, parser, scope_of, split, w
 
 W_P, W_R, W_T, W_TBL, W_TR, W_TC = w("p"), w("r"), w("t"), w("tbl"), w("tr"), w("tc")
 W_PPR, W_RPR, W_VAL, W_NUMPR, W_PSTYLE = w("pPr"), w("rPr"), w("val"), w("numPr"), w("pStyle")
 W_SECTPR, W_LINK, W_FLDCHAR, KEEP = w("sectPr"), w("hyperlink"), w("fldChar"), w("docxKeep")
 RID = "{%s}id" % R
+W_TXBX, CHOICE, FALLBACK = w("txbxContent"), "{%s}Choice" % MC, "{%s}Fallback" % MC
+BOXED = w("docxBoxed")            # the id of a block inside a text box; never saved
 WRAPPERS = {w("sdt"), w("sdtContent"), w("customXml")}
 TRACKED = {w(t) for t in ("ins", "del", "moveFrom", "moveTo", "rPrChange", "pPrChange",
                           "tblPrChange", "trPrChange", "tcPrChange", "sectPrChange", "cellIns",
@@ -59,6 +62,15 @@ OUR_CLASSES = {"docx-tab", "page-break"}
 OBJECT_CHAR = "\ufffc"            # stands for a kept item in the text of a paragraph
 ACTIONS = ("replace", "insert_after", "insert_before", "delete")
 ROW_ACTIONS = ("insert_row_after", "insert_row_before", "delete_row")
+REPLACE_ALL = "replace_all"
+
+LIMITS = """\
+- These cannot be made here: footnotes, a table of contents, page numbers, landscape
+  pages, margins or other page setup, text columns, new text boxes or shapes, and
+  pictures from a web address. Never imitate them with ordinary text. Leave them out,
+  do the rest of the request, and tell the user what has to be added in Word.
+- To put things side by side use a table without borders, never float or columns.
+"""
 
 INSTRUCTIONS = """\
 You are given part of a Word document as HTML. Every block has an id.
@@ -67,18 +79,30 @@ Answer with JSON only, listing just the blocks that must change:
 {"doc": "<the data-doc value>", "edits": [
   {"action": "replace", "id": "b2", "html": "<p>New text of the paragraph</p>"},
   {"action": "insert_after", "id": "b3", "html": "<p>A new paragraph</p>"},
-  {"action": "delete", "id": "b9"}
+  {"action": "delete", "id": "b9"},
+  {"action": "replace_all", "find": "Jane Roe", "with": "Mary Major"}
 ]}
 
 - "replace" needs exactly one paragraph and changes one paragraph. Return its
   whole text. To add paragraphs use "insert_after" or "insert_before".
+- "replace_all" changes a text in every place of the document, headers and
+  footers included, and keeps the formatting of each place. Use it for a name,
+  date or amount that changes wherever it occurs, instead of replacing every
+  paragraph. "find" and "with" are plain text without tags (14<sup>th</sup> is
+  14th). Only whole words in the same upper and lower case match, so give one
+  edit per spelling (JANE ROE, Jane Roe). It is applied before all other edits:
+  a paragraph you also replace needs the new text in its html.
 - To change a table, replace the paragraphs inside its cells (b5.1, b5.2 ...).
 - To add a table row, name any paragraph in the row it should look like and give
   one text per cell: {"action": "insert_row_after", "id": "b5.3", "cells":
   ["<p>Travel</p>", "<p>$40</p>"]}. "insert_row_before" and "delete_row" (no
   cells) work the same way.
 - <header> and <footer> blocks (ids such as h1-b1) are changed like any other.
+- The paragraphs in a <div data-box="..."> are the text of the text box that this
+  <img id="..."> stands for. Change them by their own ids, like any paragraph.
 - Keep every <img id="..."> of a paragraph you replace, unchanged, exactly once.
+- A class such as f1 is only a short name for formatting that many paragraphs
+  have; <style> says what it stands for.
 - Use only classes that already appear in the document. Do not write ids on
   new paragraphs.
 - data-num is the number Word shows. It is computed; never type it in the text.
@@ -88,7 +112,7 @@ Answer with JSON only, listing just the blocks that must change:
 - Only if the user wants to see the change as a tracked change (redline), mark
   it: <p>within <del>30</del><ins>45</ins> days</p>. Otherwise write just the
   new text.
-"""
+""" + LIMITS
 
 
 class EditError(ValueError):
@@ -183,6 +207,18 @@ def _text_of(nodes):
     return "".join(t.text or "" for n in nodes for t in n.iter(W_T, w("delText")))
 
 
+def _boxes(el):
+    """The text boxes in an element: not the second copy that is kept for old
+    versions of Word, and not a box inside a box."""
+    for box in el.iter(W_TXBX):
+        for a in box.iterancestors():
+            if a is el:
+                yield box
+                break
+            if a.tag in (FALLBACK, W_TXBX):
+                break
+
+
 def _depth_change(el):
     kinds = [f.get(w("fldCharType")) for f in el.iter(W_FLDCHAR)]
     return kinds.count("begin") - kinds.count("end")
@@ -228,7 +264,7 @@ def _run_items(run, link):
         if child.tag == w("commentReference"):
             out.append(Item("mark", nodes=[alone], end=True))
         else:
-            label = _label(child)
+            label = "text box" if any(p.get(BOXED) for p in child.iter(W_P)) else _label(child)
             # A shape is often stored twice; the first form is the current one.
             shown = _text_of([child[0] if len(child) else child]) if label == "shape" else ""
             out.append(Item("keep", nodes=[alone], link=link,
@@ -279,6 +315,89 @@ def flat(items):
     """Text of the items, one character per kept thing; positions match _split_at."""
     return "".join(i.text if i.kind == "text" else OBJECT_CHAR if i.kind == "keep" else ""
                    for i in items)
+
+
+INLINE_TAG = re.compile(r"</?(?:a|b|i|u|s|em|strong|sup|sub|span|p)\b[^<>]*>", re.I)
+
+
+def _phrase(text):
+    """The text to find or to put in, without the HTML a model may have copied along."""
+    text = re.sub(r"<br\b[^<>]*>", "\n", text, flags=re.I)
+    text = unescape(INLINE_TAG.sub("", text)).replace("\r\n", "\n")
+    if re.search(r"[\x00-\x08\x0b-\x1f\ufffc\ufffe\uffff\ud800-\udfff]", text):
+        raise EditError("the text holds characters a Word file cannot store")
+    return text
+
+
+def _pattern(find, flags=0):
+    """Matches the text as whole words and whole numbers; any space matches any
+    other, and straight quotes match curly ones."""
+    out = []
+    for piece in re.findall(r"\s+|['\u2018\u2019]|[\"\u201c\u201d]|.", find):
+        out.append(r"\s+" if piece.isspace() and re.search(r"[\t\n]", piece)
+                   else r"[ \u00a0]+" if piece.isspace() else "['\u2018\u2019]" if piece in "'\u2018\u2019"
+                   else "[\"\u201c\u201d]" if piece in "\"\u201c\u201d" else re.escape(piece))
+    before = r"(?<!\w)" if re.match(r"\w", find) else ""
+    after = r"(?!\w)" if re.search(r"\w\Z", find) else ""
+    if find[0].isdigit():
+        before += r"(?<!\d[.,])"
+    if find[-1].isdigit():
+        after += r"(?![.,]\d)"
+    return re.compile(before + "".join(out) + after, flags)
+
+
+def _alike(text):
+    """Text for comparing: no-break spaces and curly quotes count as plain ones."""
+    return text.translate({0xa0: " ", 0x2018: "'", 0x2019: "'", 0x201c: '"', 0x201d: '"'})
+
+
+def _swap(items, spots):
+    """Put new texts at places of a paragraph. spots: [(start, end, text)] in the
+    order of flat(items). Each part of a new text looks like the part it stands
+    for: "th" in a new date is raised if it was raised in the old one."""
+    owner = []                              # the item of every position
+    for item in items:
+        if item.kind != "mark":
+            owner += [item] * (len(item.text) if item.kind == "text" else 1)
+    text, out, at = flat(items), [], 0
+
+    def add(piece, item):
+        if item.kind != "text":
+            out.append(item)
+        elif piece and out and out[-1][1] is item:
+            out[-1] = (out[-1][0] + piece, item)
+        elif piece:
+            out.append((piece, item))
+
+    def keep(start, end):
+        for n in range(start, end):
+            add(text[n], owner[n])
+
+    def main(start, end):
+        weight = {}
+        for item in owner[start:end]:
+            weight[id(item)] = weight.get(id(item), 0) + 1
+        return max(owner[start:end], key=lambda i: weight[id(i)])
+
+    words = re.compile(r"\d+|[^\W\d]+|\s+|.", re.S)
+    for start, end, new in spots:
+        keep(at, start)
+        at = end
+        old = [(start + m.start(), start + m.end()) for m in words.finditer(text[start:end])]
+        fresh = words.findall(new)
+        ops = SequenceMatcher(None, [_alike(text[a:b]) for a, b in old], [_alike(t) for t in fresh],
+                              autojunk=False).get_opcodes()
+        for op, i1, i2, j1, j2 in ops:
+            if op == "equal":
+                keep(old[i1][0], old[i2 - 1][1])
+            elif op == "replace" and i2 - i1 == j2 - j1:
+                for (a, b), piece in zip(old[i1:i2], fresh[j1:j2]):
+                    add(piece, main(a, b))
+            elif op != "delete":
+                a, b = (old[i1][0], old[i2 - 1][1]) if op == "replace" else (start, end)
+                add("".join(fresh[j1:j2]), main(a, b))
+    keep(at, len(text))
+    return [e if isinstance(e, Item) else Item("text", e[0], e[1].rpr, e[1].link) for e in out]
 
 
 def readable(items):
@@ -345,7 +464,23 @@ def _moved(old, new, places):
     return out
 
 
-def _carry_marks(old, new):
+def _shifted(spots, places):
+    """Like _moved, for texts put in at known spots [(start, end, text)]: a mark
+    inside such a spot goes to its edge, so that it takes in the whole new text."""
+    out, last = [], 0
+    for at, end in places:
+        to = at
+        for a, b, text in spots:
+            if at >= b:
+                to += len(text) - (b - a)
+            elif at > a:
+                to += a - at + (len(text) if end else 0)
+        last = max(last, to)
+        out.append(last)
+    return out
+
+
+def _carry_marks(old, new, spots=None):
     """Put the invisible marks of the old items at the matching place in the new ones."""
     marks, places, at = [], [], 0
     for item in old:
@@ -356,7 +491,8 @@ def _carry_marks(old, new):
             at += len(item.text) if item.kind == "text" else 1
     if not marks:
         return new
-    waiting = list(zip(_moved(flat(old), flat(new), places), marks))
+    waiting = list(zip(_moved(flat(old), flat(new), places) if spots is None
+                       else _shifted(spots, places), marks))
     out, at = [], 0
     for item in new:
         size = len(item.text) if item.kind == "text" else 1
@@ -539,6 +675,13 @@ class _FragmentBuilder(_Builder):
             self.rels.save(self.parts)
 
 
+def _not_found(result):
+    if result["kept"]:
+        return "it only occurs where it cannot be changed: " + ", ".join(result["kept"])
+    return ("\"%s\" does not occur in the document as whole words with this upper and lower case"
+            % result["before"])
+
+
 class Editor:
     def __init__(self, parts, part=None, prefix=""):
         """part: a header or footer to edit in place of the body; its ids start with prefix."""
@@ -559,6 +702,7 @@ class Editor:
         found = etree.fromstring(self.parts[name], parser()).iter(w("style")) if name else ()
         self.styles = {s.get(w("styleId")): s for s in found if s.get(w("styleId"))}
         self.numbering = Numbering(self.parts, main, self.styles)
+        self.short = None                   # {css: short class name}, see _short_names
         self.blocks, self.ids, self.locked = {}, {}, {}
         self.next = 1
         for el in self._children(self.body):
@@ -592,6 +736,12 @@ class Editor:
     def _add(self, el, name):
         self.blocks[name] = el
         self.ids[el] = name
+        if next(el.iterancestors(W_TXBX), None) is not None:
+            el.set(BOXED, name)
+        if el.tag == W_P:
+            inside = [child for box in _boxes(el) for child in self._children(box)]
+            for n, child in enumerate(inside, 1):
+                self._add(child, "%s.t%d" % (name, n))
         if el.tag == W_TBL:
             n = 0
             for _row, cells in self._rows(el):
@@ -599,6 +749,43 @@ class Editor:
                     for child in self._children(cell):
                         n += 1
                         self._add(child, "%s.%d" % (name, n))
+
+    def _write(self, el, items):
+        """write_items puts copies of kept things into the paragraph, so the ids of
+        what is inside its text boxes must move to these copies."""
+        write_items(el, items)
+        for child in el.iter(W_P, W_TBL):
+            name = child.get(BOXED)
+            if name is not None and child is not el and child is not self.blocks.get(name):
+                old = self.blocks.get(name)
+                self.ids.pop(old, None)
+                if old in self.locked:
+                    self.locked[child] = self.locked.pop(old)
+                self.blocks[name], self.ids[child] = child, name
+
+    @staticmethod
+    def _copies(el):
+        """[(text box, its second copy for old versions of Word)] around a block."""
+        out = []
+        for box in el.iterancestors(W_TXBX):
+            choice = next((a for a in box.iterancestors() if a.tag in (CHOICE, FALLBACK)), None)
+            if choice is None or choice.tag == FALLBACK:
+                continue
+            other = choice.getparent().find(FALLBACK)
+            mine, theirs = list(_boxes(choice)), list(_boxes(other)) if other is not None else []
+            if box in mine and len(mine) == len(theirs):
+                out.append((box, theirs[mine.index(box)]))
+        return out
+
+    @staticmethod
+    def _sync(copies):
+        for box, other in copies:
+            for child in list(other):
+                other.remove(child)
+            for child in box:
+                other.append(deepcopy(child))
+            for child in other.iter(W_P, W_TBL):
+                child.attrib.pop(BOXED, None)
 
     def _lock(self):
         """Paragraphs whose change could damage the document."""
@@ -702,7 +889,7 @@ class Editor:
         for name in (first, last):
             if name is not None and name not in names:
                 self._block(name)
-                raise EditError("%s is inside a table; name the table instead" % name)
+                raise EditError("%s is inside a table or text box; name the block around it instead" % name)
         start = names.index(first) if first else 0
         end = names.index(last) if last else len(names) - 1
         return top[start:end + 1]
@@ -717,6 +904,7 @@ class Editor:
                 raise EditError("%s does not start a section; see the outline" % section)
             first, last = entry["id"], entry["last"]
         used = set()
+        self._short_names()
         lines = self._lines(first, last, used)
         return "<main data-doc=\"%s\">\n%s%s\n</main>\n" % (
             self.version, self._style_guide(used), "\n".join(lines))
@@ -740,18 +928,51 @@ class Editor:
         if el in self.locked:
             attrs.append(("data-locked", self.locked[el]))
         shared = _shared(items)
-        css = []
+        css = self._block_css(el, items)
+        if css in (self.short or {}):
+            used.add(self.short[css])
+            if style:
+                attrs[1] = ("class", style + " " + self.short[css])
+            else:
+                attrs.insert(1, ("class", self.short[css]))
+        elif css:
+            attrs.append(("style", css))
+        out = ["<%s%s>%s</%s>" % (tag, "".join(' %s="%s"' % (k, escape(v)) for k, v in attrs),
+                                  self._inline_html(name, items, shared, used), tag)]
+        for n, item in enumerate((i for i in items if i.kind == "keep"), 1):
+            for box in (b for node in item.nodes for b in _boxes(node)):
+                inside = [self.blocks.get(c.get(BOXED)) for c in self._children(box)]
+                out.append('<div data-box="%s.k%d">\n%s\n</div>' % (name, n, "\n".join(
+                    self._block_html(c, labels, used) for c in inside if c is not None)))
+        return "\n".join(out)
+
+    def _block_css(self, el, items=None):
+        """The formatting a paragraph has on top of its style."""
+        ppr, css = el.find(W_PPR), []
         if ppr is not None:
             own = deepcopy(ppr)
             for child in own.findall(W_RPR):
                 own.remove(child)
             css = ["%s:%s" % d for d in parse_style(encode_bag(own, "p", Stats()))
                    if not d[0].startswith("--")]
-        css += _css(shared)
-        if css:
-            attrs.append(("style", ";".join(css)))
-        return "<%s%s>%s</%s>" % (tag, "".join(' %s="%s"' % (k, escape(v)) for k, v in attrs),
-                                  self._inline_html(name, items, shared, used), tag)
+        return ";".join(css + _css(_shared(read_items(el) if items is None else items)))
+
+    def _short_names(self):
+        """Formatting that many paragraphs repeat gets a class name (f1, f2 ...), so
+        that it is written once. The names depend only on the file, so another
+        Editor for the same file knows them too."""
+        if self.short is None:
+            count = {}
+            for el in self.ids:
+                css = self._block_css(el) if el.tag == W_P else ""
+                if css:
+                    count[css] = count.get(css, 0) + 1
+            often = [css for css, n in count.items() if n >= 3 and (n - 1) * len(css) > 80]
+            prefix = "f"
+            while any(re.fullmatch(prefix + r"\d+", s) for s in self.styles):
+                prefix += "x"
+            self.short = {css: "%s%d" % (prefix, n) for n, css in enumerate(often, 1)}
+        return self.short
 
     def _href(self, link):
         if link.get(RID):
@@ -853,6 +1074,7 @@ class Editor:
                 default = default or css
             else:
                 rules.setdefault(m.group(2), css)
+        rules.update({name: css for css, name in (self.short or {}).items()})
         out = ["p{%s}" % default] if default else []
         out += [".%s{%s}" % (i, rules[i]) for i in sorted(s for s in used if s) if i in rules]
         return "<style>\n%s\n</style>\n" % "\n".join(out) if out else ""
@@ -867,10 +1089,17 @@ class Editor:
         if version is not None and version != self.version:
             raise EditError("these edits were made for another version of the document "
                             "(%s, this one is %s)" % (version, self.version))
+        if "class=" in json.dumps(edits, default=str):
+            self._short_names()             # before anything changes
+        everywhere = [(n, e) for n, e in enumerate(edits)
+                      if isinstance(e, dict) and e.get("action") == REPLACE_ALL]
+        done = self._replace_all(everywhere)
         results, tails = [], {}
         for n, edit in enumerate(edits):
             result = {"index": n, "action": None, "id": None, "ok": False}
-            results.append(result)
+            results.append(done.get(n, result))
+            if n in done:
+                continue
             try:
                 if not isinstance(edit, dict):
                     raise EditError("an edit must be an object")
@@ -878,10 +1107,11 @@ class Editor:
                 result.update(action=action, id=name)
                 if action not in ACTIONS + ROW_ACTIONS:
                     raise EditError("unknown action \"%s\"; use %s"
-                                    % (action, ", ".join(ACTIONS + ROW_ACTIONS)))
+                                    % (action, ", ".join(ACTIONS + ROW_ACTIONS + (REPLACE_ALL,))))
                 if action in ACTIONS and action != "delete" and not isinstance(html, str):
                     raise EditError("\"%s\" needs html" % action)
                 el = self._block(name)
+                copies = self._copies(el)
                 if action == "replace":
                     result.update(self._replace(name, el, html))
                 elif action == "delete":
@@ -894,26 +1124,129 @@ class Editor:
                 else:
                     result.update(self._insert(name, el, html, action == "insert_after",
                                                edit.get("like"), tails))
+                self._sync(copies)
                 result["ok"] = True
                 self.changed = True
             except (EditError, ValueError, etree.LxmlError) as error:
                 result["error"] = str(error)
+        self._other_spellings(everywhere, done)
         return results
+
+    def _replace_all(self, edits):
+        """Replace texts wherever they occur, all at once, so that one edit never
+        finds what another has put in. Where two overlap the longer one wins."""
+        results, wanted = {}, []
+        for n, edit in edits:
+            find, new = edit.get("find"), edit.get("with")
+            result = results[n] = {"index": n, "action": REPLACE_ALL, "id": None, "ok": False,
+                                   "places": 0, "blocks": [], "kept": [], "warnings": []}
+            try:
+                if not isinstance(find, str) or not isinstance(new, str):
+                    raise EditError("\"replace_all\" needs \"find\" and \"with\"")
+                find, new = _phrase(find).strip(), _phrase(new).strip()
+                if not re.search(r"\w", find):
+                    raise EditError("\"find\" holds no text to look for")
+                if find == new:
+                    raise EditError("\"find\" and \"with\" are the same")
+                wanted.append((n, _pattern(find), new))
+                result.update(before=find, after=new)
+            except EditError as error:
+                result["error"] = str(error)
+        covered = set()
+        for name in list(self.ids.values()) if wanted else ():
+            el = self.blocks[name]          # the paragraph before may have moved it
+            if el.tag != W_P:
+                continue
+            items = read_items(el)
+            text = flat(items)
+            hits = [(m.start(), m.end(), n, new) for n, pattern, new in wanted for m in pattern.finditer(text)]
+            for n, pattern, _new in wanted:
+                results[n]["kept"] += ["%s (%s)" % (name, i.label.split(":")[0]) for i in items
+                                       if i.kind == "keep" and i.label != "text box" and pattern.search(i.label)]
+            spots = []
+            for hit in sorted(hits, key=lambda h: (h[0] - h[1], h[2])):
+                if any(hit[0] < s[1] and s[0] < hit[1] for s in spots):
+                    covered.add(hit[2])
+                elif el in self.locked:
+                    results[hit[2]]["kept"].append("%s (%s)" % (name, self.locked[el]))
+                else:
+                    spots.append(hit)
+            if not spots:
+                continue
+            spots.sort()
+            links = {id(i.link): i.link for i in items if i.link is not None}
+            texts = [(a, b, new) for a, b, _n, new in spots]
+            content = _swap(items, texts)
+            self._write(el, _carry_marks(items, content, texts))
+            self._sync(self._copies(el))
+            self.changed = True
+            for a, b, n, _new in spots:
+                results[n]["places"] += 1
+                if name not in results[n]["blocks"]:
+                    results[n]["blocks"].append(name)
+                for link in links.values():
+                    target, shown = self._href(link), "".join(i.text for i in items if i.link is link)
+                    if text[a:b] in shown and text[a:b] in target:
+                        results[n]["warnings"].append("the link in %s still leads to %s" % (name, target))
+        for n, _pattern_, _new in wanted:
+            result = results[n]
+            result["ok"] = bool(result["places"]) or n in covered
+            if n in covered and not result["places"]:
+                result["warnings"].append("every place was already changed by a longer text")
+            if not result["ok"]:
+                result["error"] = _not_found(result)
+            elif result["kept"]:
+                result["warnings"].append("not changed in " + ", ".join(result["kept"]))
+        return results
+
+    def _other_spellings(self, edits, results):
+        """Warn where a replaced text is left with other upper and lower case."""
+        for n, _edit in edits:
+            result = results[n]
+            if not result["ok"] or result["before"].lower() in result["after"].lower():
+                continue
+            pattern, left = _pattern(result["before"], re.I), {}
+            for el, name in self.ids.items():
+                if el.tag == W_P and self.blocks.get(name) is not None:
+                    for m in pattern.finditer(flat(read_items(el))):
+                        if _alike(m.group(0)) != _alike(result["before"]):
+                            left.setdefault(m.group(0), []).append(name)
+            for text, names in left.items():
+                result["warnings"].append("\"%s\" is still in %s" % (text, ", ".join(dict.fromkeys(names))))
 
     def save(self):
         """{part name: bytes} of the document with the edits made so far."""
         parts = dict(self.parts)
         if self.changed:
+            boxed = [(el, el.attrib.pop(BOXED)) for el in self.root.iter(W_P, W_TBL) if el.get(BOXED)]
             parts[self.doc] = _serialize(self.root)
+            for el, name in boxed:
+                el.set(BOXED, name)
         return parts
 
-    def _fragment(self, html):
-        """The HTML of an edit as an element holding its nodes, classes checked."""
+    def _fragment(self, html, own=None):
+        """The HTML of an edit as an element holding its nodes, classes checked.
+        own: the paragraph it is for, whose formatting need not be written again."""
         if html.strip():
             holder = lxml.html.fragment_fromstring(html, create_parent="div")
         else:
             holder = etree.Element("div")
+        self.notes = []
+        short = {name: css for css, name in (self.short or {}).items()}
+        mine = short and own is not None and self._block_css(own)
+        for el in holder.iter() if short else ():
+            names = (el.get("class") or "").split() if isinstance(el.tag, str) else []
+            css = [short[name] for name in names if name in short]
+            if css:
+                rest = " ".join(name for name in names if name not in short)
+                el.attrib.pop("class") if not rest else el.set("class", rest)
+                css = [c for c in css if c != mine]
+                if css:
+                    el.set("style", ";".join(css + [el.get("style") or ""]).rstrip(";"))
         for el in holder.iter():
+            if el.tag == "table" and el.get("class") and not set(el.get("class").split()) & set(self.styles):
+                self.notes.append("the document has no table style \"%s\"; used the look of its other "
+                                  "tables or thin lines" % el.attrib.pop("class"))
             for name in (el.get("class") or "").split() if isinstance(el.tag, str) else ():
                 if name not in self.styles and name not in OUR_CLASSES:
                     raise EditError("the document has no style \"%s\"" % name)
@@ -965,7 +1298,7 @@ class Editor:
             raise EditError("%s is a table; replace the paragraphs inside its cells instead" % name)
         if el in self.locked:
             raise EditError("%s cannot be changed: %s" % (name, self.locked[el]))
-        holder = self._fragment(html)
+        holder = self._fragment(html, el)
         inside = [c for c in holder if local(c) in BLOCK]
         loose = (holder.text or "").strip() or any((c.tail or "").strip() for c in inside)
         if inside:
@@ -1027,7 +1360,7 @@ class Editor:
         _format(content, _base(old, el.find(W_PPR)), old)
         content = _carry_marks(old, content)
         self._commit(builder)
-        write_items(el, content)
+        self._write(el, content)
         _merge_ppr(el, made[0].find(W_PPR))
         if style is not None and style != self._style_of(el):
             _set_style(el, style)
@@ -1059,14 +1392,13 @@ class Editor:
         if not made:
             raise EditError("the html holds nothing to insert")
         joins = self._joins(made[0 if after else -1], donor, like is not None, builder)
+        warn += self.notes
+        near = self._tables_near(el)
         for p in made:
             if p.tag == W_P:
                 self._dress(p, donor, like is not None, joins)
-            elif p.find("%s/%s" % (w("tblPr"), w("tblStyle"))) is None and "TableGrid" in self.styles \
-                    and p.find("%s/%s" % (w("tblPr"), w("tblBorders"))) is None:
-                ref = etree.Element(w("tblStyle"))
-                ref.set(W_VAL, "TableGrid")
-                p.find(w("tblPr")).insert(0, ref)
+            for table in p.iter(W_TBL):
+                dress_table(table, near, self.styles)
 
         where = el
         if after:
@@ -1097,6 +1429,15 @@ class Editor:
             self._lock_changes(child)
         return {"new_ids": new_ids, "after": "\n".join(self.text(i) for i in new_ids),
                 "warnings": warn}
+
+    def _tables_near(self, el):
+        """The tables of the document: from el back to the start, then the ones after it."""
+        before, after, passed = [], [], False
+        for child in self.body.iter(el.tag, W_TBL):
+            if child.tag == W_TBL:
+                (after if passed else before).append(child)
+            passed = passed or child is el
+        return before[::-1] + after
 
     def _joins(self, p, donor, forced, builder):
         """The new list that simply goes on with the list of the donor, or None.
@@ -1174,8 +1515,8 @@ class Editor:
                             "replace it with an empty <p></p> instead" % name)
         if parent is not self.body:
             if not others or (parent.tag == W_TC and others[-1].tag != W_P):
-                raise EditError("%s cannot be deleted: its cell or content control needs a "
-                                "paragraph; replace it with an empty <p></p> instead" % name)
+                raise EditError("%s cannot be deleted: its cell, text box or content control "
+                                "needs a paragraph; replace it with an empty <p></p> instead" % name)
         k = others and [c for c in parent if c in others or c is el].index(el)
         if el.tag == W_P and 0 < k < len(others) and others[k - 1].tag == W_TBL == others[k].tag:
             raise EditError("%s cannot be deleted: it separates two tables" % name)
@@ -1203,8 +1544,8 @@ class Editor:
     # ---- table rows
 
     def _row(self, name, el):
-        row = next((a for a in el.iterancestors() if a.tag == W_TR), None) if el.tag == W_P else None
-        if row is None:
+        row = next(el.iterancestors(W_TR, W_TXBX), None) if el.tag == W_P else None
+        if row is None or row.tag != W_TR:
             raise EditError("%s is not inside a table; name a paragraph of the row" % name)
         for p in row.iter(W_P):
             if p in self.locked:
@@ -1316,16 +1657,32 @@ class WholeDocument:
         def frame_of(edit):
             name = str(edit.get("id")) if isinstance(edit, dict) else ""
             return next((p for _k, _n, p in self.frames if name.startswith(p)), "")
+
+        def everywhere(edit):
+            return isinstance(edit, dict) and edit.get("action") == REPLACE_ALL
         results = [None] * len(edits)
         for prefix in [""] + [p for _k, _n, p in self.frames]:
-            mine = [n for n, edit in enumerate(edits) if frame_of(edit) == prefix]
+            mine = [n for n, edit in enumerate(edits) if frame_of(edit) == prefix or everywhere(edit)]
             if not mine:
                 continue
             part = next((n for _k, n, p in self.frames if p == prefix), None)
             editor = Editor(self.parts, part, prefix) if part else self.body
             for n, result in zip(mine, editor.apply([edits[n] for n in mine])):
+                before = results[n]
+                if before and "before" in result:       # the same text in another part
+                    ok = before["ok"] or result["ok"]
+                    for key in ("places", "blocks", "kept", "warnings"):
+                        result[key] = before[key] + result[key]
+                    result["ok"] = ok
+                    result.pop("error", None)
+                    if not ok:
+                        result["error"] = _not_found(result)
                 results[n] = {**result, "index": n}
             self.parts = editor.save()
+        for result in results:                  # found here, but only kept places there
+            if result.get("kept") and result["ok"]:
+                result["warnings"] = [m for m in result["warnings"] if not m.startswith("not changed in")]
+                result["warnings"].append("not changed in " + ", ".join(result["kept"]))
         return results
 
     def save(self):

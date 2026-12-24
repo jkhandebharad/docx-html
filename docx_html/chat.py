@@ -1,12 +1,14 @@
-"""Chat about a Word document: the same request goes through both approaches.
+"""Chat about a Word document: the same request goes through every approach.
 
     plain    the model gets the document as plain HTML and returns all of it;
              the body is rebuilt with the Word file as the template
+    replace  the same HTML, but the model returns only pieces to find and what to
+             put there; the body is still rebuilt from the changed HTML
     ids      the model gets compact HTML with an id on every block and returns
              only the edits; nothing else in the file is touched
 
 A Session holds the uploaded files and one Lane per approach. Each lane has its
-own versions of the document, so the two never influence each other. Everything
+own versions of the document, so they never influence each other. Everything
 stays in memory and is gone when the program ends.
 """
 import io
@@ -19,7 +21,7 @@ from lxml import etree
 
 from . import claude
 from .audit import W_TR, _File, _frames, audit, baseline
-from .edits import ACTIONS, INSTRUCTIONS, ROW_ACTIONS, EditError, WholeDocument
+from .edits import ACTIONS, INSTRUCTIONS, LIMITS, REPLACE_ALL, ROW_ACTIONS, EditError, WholeDocument
 from .package import write_docx
 from .plain import docx_to_plain_html, plain_html_to_docx
 from .xmljson import w
@@ -53,17 +55,57 @@ You get the document as HTML. Answer in exactly this form:
   src, data-... attribute, docx-tab, page-break and docx-textbox as it is.
 - Give new paragraphs, tables and list items the classes and style attributes of
   similar ones in the document. Do not add style sheets or scripts.
+- New content goes inside a <div class="docx-section">, never after it. Give a new
+  table the class of a table in the document if there is one.
 - The page header and footer are not in the HTML and cannot be changed. If the
   request needs that, say so in your reply.
 - If nothing must change, leave out <document> altogether.
-"""
+""" + LIMITS
+
+REPLACE = """\
+You get the document as HTML. Answer with JSON only, listing just what changes:
+
+{"reply": "your reply to the user", "edits": [
+  {"find": "a piece of the HTML", "replace": "what stands there instead", "all": false}
+]}
+
+- "find" is copied from inside <body> character for character, with its tags. It
+  must occur exactly once: take in more of the text around it until it does. Keep
+  it as short as that allows, and never return the whole document.
+- With "all": true every occurrence is replaced. Use it for a name or another
+  detail that changes everywhere, and only if every place really must change.
+- Text may be split over several <span> elements; copy it with the tags between.
+- To add something, find the end of the element before it, including its closing
+  tag, and repeat that piece in "replace" with the new HTML after it. To delete,
+  give the whole element and an empty "replace".
+- Tags must stay balanced: "replace" opens and closes what "find" does.
+- All edits apply to the document as you see it, not one after another, and must
+  not overlap.
+- Keep every class, style attribute, <div class="docx-section">, <img> with its
+  src, data-... attribute, docx-tab, page-break and docx-textbox that you do not
+  have to change. Give new paragraphs, tables and list items the classes and style
+  attributes of similar ones. New content goes inside a <div class="docx-section">.
+- The page header and footer are not in the HTML and cannot be changed. If the
+  request needs that, say so in your reply.
+- If nothing must change, "edits" is an empty list.
+""" + LIMITS
+
+REPLACE_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["reply", "edits"],
+    "properties": {"reply": {"type": "string"}, "edits": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["find", "replace", "all"],
+        "properties": {"find": {"type": "string"}, "replace": {"type": "string"},
+                       "all": {"type": "boolean"}}}}}}
 
 IDS = INSTRUCTIONS + """
 In this chat the JSON object also has a "reply" for the user, before the others:
 {"reply": "...", "doc": "...", "edits": [...]}
-Give "html" for every action except delete, insert_row_... and delete_row, "cells"
-only for insert_row_..., and null for what does not apply. If nothing must
-change, "edits" is an empty list.
+Give "id" for every action except replace_all, "find" and "with" only for
+replace_all, "html" only for replace, insert_after and insert_before, "cells"
+only for insert_row_..., "like" only for insert_after and insert_before when the
+new paragraph should not look like the one it is placed next to (for example a
+normal paragraph right after a list item), and null for what does not apply. If
+nothing must change, "edits" is an empty list.
 """
 
 SCHEMA = {
@@ -71,14 +113,17 @@ SCHEMA = {
     "properties": {
         "reply": {"type": "string"}, "doc": {"type": "string"},
         "edits": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["action", "id", "html", "cells"],
-            "properties": {"action": {"type": "string", "enum": list(ACTIONS + ROW_ACTIONS)},
-                           "id": {"type": "string"}, "html": {"type": ["string", "null"]},
-                           "cells": {"type": ["array", "null"], "items": {"type": "string"}}}}}}}
+            "type": "object", "additionalProperties": False, "required": ["action", "id", "html", "cells", "like",
+                                                                              "find", "with"],
+            "properties": {"action": {"type": "string", "enum": list(ACTIONS + ROW_ACTIONS + (REPLACE_ALL,))},
+                           "id": {"type": ["string", "null"]}, "html": {"type": ["string", "null"]},
+                           "cells": {"type": ["array", "null"], "items": {"type": "string"}},
+                           "like": {"type": ["string", "null"]},
+                           "find": {"type": ["string", "null"]}, "with": {"type": ["string", "null"]}}}}}}
 
 DATA_URI = re.compile(r"data:[\w.+/-]+;base64,[A-Za-z0-9+/=\s]+")
 STYLES = re.compile(r'<style class="docx-styles">.*?</style>\s*', re.S)
-LANES = {"plain": "Plain HTML", "ids": "Edit by IDs"}
+LANES = {"plain": "Plain HTML", "replace": "Plain HTML + replace", "ids": "Edit by IDs"}
 
 
 class Stopped(Exception):
@@ -165,7 +210,92 @@ class Plain:
             if not found:
                 steps.append({"ok": False, "text": "picture %d is not in the answer" % n})
         parts, warnings = plain_html_to_docx(html, self.parts)
-        return parts, steps + [{"ok": False, "text": text} for text in warnings], []
+        return parts, steps + [{"ok": False, "text": text, "missing": text.startswith("text check:")}
+                               for text in warnings], []
+
+
+TAG = re.compile(r"<(/?)([a-zA-Z][\w-]*)[^<>]*?(/?)>")
+VOID = {"br", "img", "hr", "col", "meta", "link", "input", "wbr"}
+
+
+def _balance(html):
+    """What a piece of HTML leaves open at its ends: the rest of a tag it starts
+    in, the tags it closes and opens without their partner, a tag it ends in."""
+    head, tail = re.match(r"[^<>]*>", html), re.search(r"<[^<>]*\Z", html)
+    html = html[head.end() if head else 0:tail.start() if tail else len(html)]
+    if "<" in TAG.sub("", html):
+        raise EditError("a tag is cut off or \"<\" is not written as &lt;")
+    left = []
+    for closing, name, alone in TAG.findall(html):
+        name = name.lower()
+        if name in VOID or alone:
+            continue
+        if closing and left and left[-1] == (False, name):
+            left.pop()
+        else:
+            left.append((bool(closing), name))
+    return bool(head), left, tail.group(0) if tail else ""
+
+
+class Replace(Plain):
+    system, schema = REPLACE, REPLACE_SCHEMA
+
+    def read(self, answer):
+        try:
+            data = json.loads(answer)
+            reply, edits = data["reply"], data["edits"]
+            edits = [{"find": e["find"], "replace": e["replace"], "all": bool(e.get("all"))} for e in edits]
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise EditError("the answer is not the agreed JSON: %s" % error)
+        return reply.strip(), edits or None
+
+    def places(self, edit):
+        """[(start, end)] of the piece to find in the HTML."""
+        find, start = edit["find"], self.shown.index("<body")
+        start = self.shown.index(">", start) + 1
+        if not find.strip():
+            raise EditError("\"find\" is empty")
+        if _balance(find) != _balance(edit["replace"]):
+            raise EditError("\"replace\" does not open and close the same tags as \"find\"")
+        end = self.shown.rindex("</body>")
+        exact = re.compile(re.escape(find))
+        spaced = re.compile(r"\s+".join(re.escape(word) for word in find.split()))
+        for pattern in (exact, spaced):         # line breaks are easily copied as spaces
+            found = [m.span() for m in pattern.finditer(self.shown, start, end)]
+            if "<" not in find and ">" not in find:     # words are meant as text, not as part of a tag
+                text = [(a, b) for a, b in found if self.shown.rfind("<", 0, a) <= self.shown.rfind(">", 0, a)]
+                found = text or ([] if edit["all"] else found)
+            if found:
+                break
+        if not found:
+            raise EditError("\"find\" does not occur in the document")
+        if len(found) > 1 and not edit["all"]:
+            raise EditError("\"find\" occurs %d times; take in more of the text around it" % len(found))
+        return found
+
+    def apply(self, edits):
+        plain = lambda html: " ".join(re.sub(r"<[^>]*>", " ", html).split())
+        taken, steps, rejected = [], [], []
+        for n, edit in enumerate(edits):
+            text = "replace %d" % (n + 1)
+            try:
+                found = self.places(edit)
+                if any(a < d and c < b for a, b in found for c, d, _new in taken):
+                    raise EditError("it overlaps another edit")
+            except EditError as error:
+                rejected.append({"edit": edit, "error": str(error)})
+                steps.append({"ok": False, "text": "%s: rejected, %s" % (text, error)})
+                continue
+            taken += [(a, b, edit["replace"]) for a, b in found]
+            steps.append({"ok": True, "text": text + (" (%d places)" % len(found) if len(found) > 1 else ""),
+                          "before": plain(edit["find"]), "after": plain(edit["replace"])})
+        if not taken:
+            return self.parts, steps, rejected
+        html = self.shown
+        for a, b, new in sorted(taken, reverse=True):
+            html = html[:a] + new + html[b:]
+        parts, more, _none = super().apply(html)
+        return parts, steps + more, rejected
 
 
 class Ids:
@@ -190,7 +320,10 @@ class Ids:
         results = self.doc.apply(answer)
         steps, rejected = [], []
         for result in results:
-            text = "%s %s" % (result.get("action"), result.get("id"))
+            text = "%s %s" % (result.get("action"), result.get("id") or "")
+            if result.get("places"):
+                text = "replace_all in %d place%s (%s)" % (
+                    result["places"], "s" * (result["places"] > 1), ", ".join(result["blocks"]))
             if not result["ok"]:
                 rejected.append({"edit": edits[result["index"]], "error": result["error"]})
                 steps.append({"ok": False, "text": "%s: rejected, %s" % (text, result["error"])})
@@ -201,7 +334,7 @@ class Ids:
         return self.doc.save(), steps, rejected
 
 
-WORK = {"plain": Plain, "ids": Ids}
+WORK = {"plain": Plain, "replace": Replace, "ids": Ids}
 
 
 def say(documents, history, request, extra=""):
@@ -226,7 +359,8 @@ class Session:
         file = {"name": name, "kind": "word" if parts else "text"}
         if parts:
             file["parts"], file["text"] = parts, reading_text(parts)
-            file["baseline"] = baseline(parts)
+            file["baseline"] = baseline(parts)      # replacing pieces of the HTML loses what the HTML loses
+            file["baseline"]["replace"] = file["baseline"]["plain"]
         else:
             file["text"] = text
         self.files.append(file)
@@ -322,13 +456,14 @@ class Session:
                 if not rejected or not fix or number:
                     break
                 log("%d edit(s) were rejected; asking the model once to correct them" % len(rejected), "warn")
-                extra = ("<rejected_edits>\nYour other edits are already in the document above, whose ids are new. "
+                extra = ("<rejected_edits>\nYour other edits are already in the document above%s. "
                          "These were rejected. Give only corrected edits for them.\n%s\n</rejected_edits>\n\n"
-                         % json.dumps(rejected, ensure_ascii=False))
+                         % (", whose ids are new" if lane == "ids" else "", json.dumps(rejected, ensure_ascii=False)))
             if self.stop.is_set():
                 raise Stopped()
             changed = parts != current
             turn["rejected"] = len(rejected)
+            turn["missing"] = [step["text"].partition(": ")[2] for step in turn["steps"] if step.get("missing")]
             if changed:
                 emit({"type": "stage", "stage": "check"})
                 with self.local:
