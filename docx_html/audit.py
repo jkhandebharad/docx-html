@@ -27,7 +27,7 @@ HIDDEN_IN = {"{%s}Fallback" % MC, w("del"), w("moveFrom")}
 
 LABELS = {
     "pStyle": "Paragraph style", "jc": "Alignment", "spacing": "Line and paragraph spacing",
-    "ind": "Indent", "pBdr": "Paragraph border", "shd": "Background colour", "tabs": "Tab stops",
+    "letterSpacing": "Letter spacing", "ind": "Indent", "pBdr": "Paragraph border", "shd": "Background colour", "tabs": "Tab stops",
     "list": "List numbering", "keepNext": "Keep with next", "keepLines": "Keep lines together",
     "pageBreakBefore": "Page break before", "contextualSpacing": "Line and paragraph spacing",
     "rFonts": "Font", "sz": "Font size", "color": "Text colour", "b": "Bold", "i": "Italic",
@@ -79,7 +79,7 @@ def _flat(bag, fonts):
         elif name in ("spacing", "ind"):
             for key, value in el.attrib.items():
                 key = {"start": "left", "end": "right"}.get(split(key)[1], split(key)[1])
-                out[name + "." + key] = value
+                out["letterSpacing" if name == "spacing" and key == "val" else name + "." + key] = value
         elif len(el):
             sides = []
             for side in el:
@@ -129,7 +129,7 @@ def _visible(flat):
                 continue
             if piece == "lineRule" and value == "auto" or piece == "line" and value == "240":
                 continue
-        if kind == "ind" and value == "0":
+        if kind in ("ind", "letterSpacing") and value == "0":
             continue
         if piece:
             out.setdefault(kind, []).append((piece, value))

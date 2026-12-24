@@ -379,12 +379,11 @@ def _swap(items, spots):
             weight[id(item)] = weight.get(id(item), 0) + 1
         return max(owner[start:end], key=lambda i: weight[id(i)])
 
-    words = re.compile(r"\d+|[^\W\d]+|\s+|.", re.S)
     for start, end, new in spots:
         keep(at, start)
         at = end
-        old = [(start + m.start(), start + m.end()) for m in words.finditer(text[start:end])]
-        fresh = words.findall(new)
+        old = [(start + m.start(), start + m.end()) for m in WORDS.finditer(text[start:end])]
+        fresh = WORDS.findall(new)
         ops = SequenceMatcher(None, [_alike(text[a:b]) for a, b in old], [_alike(t) for t in fresh],
                               autojunk=False).get_opcodes()
         for op, i1, i2, j1, j2 in ops:
@@ -568,6 +567,31 @@ def _overlay(base, new):
     return out
 
 
+WORDS = re.compile(r"\d+|[^\W\d]+|\s+|.", re.S)
+
+
+def _owners(old, new):
+    """For every position in the new content, the old item its word comes from or
+    stands in for."""
+    owner = []
+    for item in old:
+        if item.kind != "mark":
+            owner += [item] * (len(item.text) if item.kind == "text" else 1)
+    a, b = ([(m.start(), m.end()) for m in WORDS.finditer(flat(items))] for items in (old, new))
+    before, after = flat(old), flat(new)
+    out = [None] * len(after)
+    for op, i1, i2, j1, j2 in SequenceMatcher(None, [before[s:e] for s, e in a], [after[s:e] for s, e in b],
+                                              autojunk=False).get_opcodes():
+        for n, j in enumerate(range(j1, j2)):
+            start, end = b[j]
+            if op == "equal":
+                out[start:end] = owner[a[i1 + n][0]:a[i1 + n][1]]
+            elif owner:                     # word for word, then like the last one before it
+                i = min(i1 + n, i2 - 1) if op == "replace" else max(i1 - 1, 0)
+                out[start:end] = [owner[a[i][0]]] * (end - start)
+    return out
+
+
 def _format(items, base, known=()):
     """Give new text its full formatting. Text that looks like a run the
     paragraph already had gets exactly that run's properties."""
@@ -575,7 +599,13 @@ def _format(items, base, known=()):
     for item in known:
         if item.kind == "text":
             originals.setdefault(tuple(sorted(look(item.rpr).items())), []).append(item)
+    exact = {id(i): etree.tostring(i.rpr) if i.rpr is not None and len(i.rpr) else b""
+             for group in originals.values() for i in group}
+    owners, at, out = None, 0, []
     for item in items:
+        start = at
+        at += len(item.text) if item.kind == "text" else item.kind != "mark"
+        out.append(item)
         if item.kind == "text":
             full = _overlay(base, item.rpr)
             if item.rpr is not None and any(c.tag not in SEEN for c in item.rpr):
@@ -584,6 +614,20 @@ def _format(items, base, known=()):
             same = originals.get(tuple(sorted(look(full).items())), [])
             own = next((o for o in same if o.text in item.text or item.text in o.text), None)
             item.rpr = own.rpr if own else same[0].rpr if same else full
+            if len({exact[id(o)] for o in same}) > 1:
+                # Runs that look alike here differ in something the HTML does not
+                # show, such as letter spacing: every word keeps its own.
+                owners = owners or _owners(known, items)
+                alike = {id(o) for o in same}
+                pieces = []
+                for char, o in zip(item.text, owners[start:at]):
+                    rpr = o.rpr if id(o) in alike else pieces[-1][1] if pieces else item.rpr
+                    if pieces and pieces[-1][1] is rpr:
+                        pieces[-1][0] += char
+                    else:
+                        pieces.append([char, rpr])
+                out[-1:] = [Item("text", text, rpr, item.link, change=item.change) for text, rpr in pieces]
+    items[:] = out
 
 
 def _merge_ppr(p, new):
