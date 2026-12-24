@@ -925,6 +925,10 @@ class _Builder:
                 css = {n.lower(): v.strip().lower() for n, v in parse_style(style)}
                 if css.get("page-break-before", css.get("break-before")) in BREAKS:
                     self.break_next = True
+                if (css.get("display", "").endswith(("flex", "grid")) or "columns" in css
+                        or "column-count" in css):
+                    self.note("side-by-side layout (flex, grid or columns) is not supported; "
+                              "the parts were placed one under another. Use a table")
                 passed = self.passed_on(style)
                 if tag == "blockquote":
                     passed += ";margin-left:36pt;margin-right:36pt"

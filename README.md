@@ -12,6 +12,8 @@ python -m docx_html roundtrip in.docx          # proves it: compares every part
 pytest
 ```
 
+Full documentation is in [docs/](docs/README.md).
+
 Prefer a page to a terminal? `python -m docx_html serve` opens a local
 upload-and-download UI at http://127.0.0.1:8765 for both directions.
 
